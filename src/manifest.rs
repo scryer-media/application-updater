@@ -112,6 +112,12 @@ pub enum UpgradeArchitecture {
     /// 64-bit ARM.
     #[serde(rename = "arm64")]
     Arm64,
+    /// 32-bit ARMv7 with hardware floating point.
+    #[serde(rename = "armv7")]
+    Armv7,
+    /// 32-bit x86.
+    #[serde(rename = "i686")]
+    I686,
     /// 64-bit x86.
     #[serde(rename = "x86_64")]
     X86_64,
@@ -122,6 +128,8 @@ impl UpgradeArchitecture {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Arm64 => "arm64",
+            Self::Armv7 => "armv7",
+            Self::I686 => "i686",
             Self::X86_64 => "x86_64",
         }
     }
