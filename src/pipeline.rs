@@ -427,6 +427,19 @@ async fn fetch_upgrade_manifest_inner(
     })
 }
 
+/// The artifact architecture for a build whose `std::env::consts::ARCH` is
+/// `arch`. A 32-bit ARM build takes the ARMv7 artifact, the only 32-bit ARM
+/// one a manifest names.
+fn host_architecture(arch: &str) -> Option<UpgradeArchitecture> {
+    match arch {
+        "aarch64" => Some(UpgradeArchitecture::Arm64),
+        "arm" => Some(UpgradeArchitecture::Armv7),
+        "x86" => Some(UpgradeArchitecture::I686),
+        "x86_64" => Some(UpgradeArchitecture::X86_64),
+        _ => None,
+    }
+}
+
 /// The artifact in `manifest` matching this host's platform, architecture and
 /// installation channel.
 pub fn select_artifact(
@@ -443,14 +456,11 @@ pub fn select_artifact(
             )));
         }
     };
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => UpgradeArchitecture::Arm64,
-        "x86_64" => UpgradeArchitecture::X86_64,
-        arch => {
-            return Err(Error::Validation(format!(
-                "no application upgrade artifact is available for architecture {arch}"
-            )));
-        }
+    let Some(arch) = host_architecture(std::env::consts::ARCH) else {
+        return Err(Error::Validation(format!(
+            "no application upgrade artifact is available for architecture {}",
+            std::env::consts::ARCH
+        )));
     };
     let channel = match installation_kind {
         InstallationKind::Portable => UpgradeChannel::Portable,
@@ -1024,6 +1034,24 @@ fn archive_error(error: impl std::fmt::Display) -> Error {
 pub(crate) mod tests {
     use super::*;
     use crate::product::test_product::EXAMPLEAPP;
+
+    // Each build takes the artifact of its own architecture, spelled as a
+    // manifest spells it; a build no artifact is made for takes none.
+    #[test]
+    fn a_host_architecture_names_its_artifact() {
+        let wire = |arch| host_architecture(arch).map(UpgradeArchitecture::as_str);
+        assert_eq!(wire("aarch64"), Some("arm64"));
+        assert_eq!(wire("arm"), Some("armv7"));
+        assert_eq!(wire("x86"), Some("i686"));
+        assert_eq!(wire("x86_64"), Some("x86_64"));
+        assert_eq!(wire("riscv64"), None);
+        for arch in ["arm64", "armv7", "i686", "x86_64"] {
+            let parsed: UpgradeArchitecture =
+                serde_json::from_value(serde_json::Value::String(arch.to_string()))
+                    .expect("a known architecture");
+            assert_eq!(parsed.as_str(), arch);
+        }
+    }
 
     #[test]
     fn a_release_asset_url_is_the_canonical_download_url() {
