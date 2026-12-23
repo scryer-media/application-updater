@@ -311,7 +311,7 @@ fn wait_for_file_release(
 
 #[cfg(windows)]
 fn apply_portable_replacements(plan: &ApplicationUpgradeHelperPlan) -> Result<(), String> {
-    use crate::helper_plan::portable_replacement_operations;
+    use crate::helper_plan::{install_staged_member, portable_replacement_operations};
 
     let mut completed = Vec::new();
     for replacement in &plan.replace {
@@ -324,13 +324,27 @@ fn apply_portable_replacements(plan: &ApplicationUpgradeHelperPlan) -> Result<()
                 "failed to retain installed executable backup: {error}"
             ));
         }
-        if let Err(error) = std::fs::rename(&operations.install_from, &operations.install_to) {
-            rollback_replacements(&completed, Some(&operations))?;
-            return Err(format!("failed to install staged executable: {error}"));
+        match install_staged_member(
+            &operations,
+            |from, to| std::fs::rename(from, to),
+            copy_staged_member,
+        ) {
+            Ok(installed) => completed.push(installed),
+            Err(error) => {
+                rollback_replacements(&completed, Some(&operations))?;
+                return Err(format!("failed to install staged executable: {error}"));
+            }
         }
-        completed.push(operations);
     }
     Ok(())
+}
+
+/// Copy a staged member to `to` and flush it, so the rename that installs it
+/// never promotes a file whose contents are still only in the cache.
+#[cfg(windows)]
+fn copy_staged_member(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
 }
 
 #[cfg(windows)]

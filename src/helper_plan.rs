@@ -196,9 +196,50 @@ pub fn portable_replacement_operations(
     }
 }
 
+/// Where a staged member is copied, beside its installed path, when the two are
+/// on different volumes.
+pub fn staged_copy_path(install_to: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.staged", install_to.display()))
+}
+
+/// Install one staged member at its installed path.
+///
+/// A rename cannot cross volumes, and the staging directory lives under the
+/// host's data directory while the executables may be installed on any drive.
+/// A member staged on another volume is copied beside its installed path and
+/// that copy is renamed into place, so the installed path is always filled by
+/// a rename.
+///
+/// Returns the operations as carried out: `install_from` is the path the member
+/// was renamed from, which is where a rollback returns it.
+pub fn install_staged_member<R, C>(
+    operations: &PortableReplacementOperations,
+    rename: R,
+    copy: C,
+) -> std::io::Result<PortableReplacementOperations>
+where
+    R: Fn(&Path, &Path) -> std::io::Result<()>,
+    C: Fn(&Path, &Path) -> std::io::Result<()>,
+{
+    match rename(&operations.install_from, &operations.install_to) {
+        Ok(()) => Ok(operations.clone()),
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
+            let copied = staged_copy_path(&operations.install_to);
+            copy(&operations.install_from, &copied)?;
+            rename(&copied, &operations.install_to)?;
+            Ok(PortableReplacementOperations {
+                install_from: copied,
+                ..operations.clone()
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Rename operations that undo replacements in reverse order.
 ///
-/// `completed` contains replacements for which the staged member was installed.
+/// `completed` contains replacements for which the staged member was installed,
+/// as [`install_staged_member`] returned them.
 /// `backup_only` is the replacement whose original executable was moved aside but
 /// whose staged member could not be installed.
 pub fn portable_replacement_rollback_operations(
@@ -693,6 +734,115 @@ mod tests {
                 operations[1].retain_backup_from.clone()
             )
         );
+    }
+
+    type Moves = std::cell::RefCell<Vec<(&'static str, PathBuf, PathBuf)>>;
+
+    fn first_operations() -> PortableReplacementOperations {
+        let plan = portable_plan();
+        portable_replacement_operations(&plan.replace[0], &plan.backup_suffix)
+    }
+
+    fn record<'a>(
+        moves: &'a Moves,
+        step: &'static str,
+    ) -> impl Fn(&Path, &Path) -> std::io::Result<()> + 'a {
+        move |from, to| {
+            moves
+                .borrow_mut()
+                .push((step, from.to_path_buf(), to.to_path_buf()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_member_staged_on_the_install_volume_is_renamed_into_place() {
+        let operations = first_operations();
+        let moves = Moves::default();
+        let installed = install_staged_member(
+            &operations,
+            record(&moves, "rename"),
+            record(&moves, "copy"),
+        )
+        .expect("install");
+        assert_eq!(installed, operations);
+        assert_eq!(
+            moves.into_inner(),
+            vec![(
+                "rename",
+                operations.install_from.clone(),
+                operations.install_to.clone()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_member_staged_on_another_volume_is_copied_beside_its_target_then_renamed() {
+        let operations = first_operations();
+        let copied = staged_copy_path(&operations.install_to);
+        assert_eq!(copied.parent(), operations.install_to.parent());
+        let moves = Moves::default();
+        let installed = install_staged_member(
+            &operations,
+            |from, to| {
+                if from == operations.install_from {
+                    return Err(std::io::ErrorKind::CrossesDevices.into());
+                }
+                record(&moves, "rename")(from, to)
+            },
+            record(&moves, "copy"),
+        )
+        .expect("install");
+        assert_eq!(
+            moves.into_inner(),
+            vec![
+                ("copy", operations.install_from.clone(), copied.clone()),
+                ("rename", copied.clone(), operations.install_to.clone()),
+            ]
+        );
+        // A rollback returns the member to the copy beside it, which is on the
+        // same volume, never to the staging directory it could not leave by rename.
+        assert_eq!(
+            portable_replacement_rollback_operations(&[installed], None),
+            vec![
+                (operations.install_to.clone(), copied),
+                (
+                    operations.retain_backup_to.clone(),
+                    operations.retain_backup_from.clone()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_install_that_fails_for_another_reason_copies_nothing() {
+        let operations = first_operations();
+        let moves = Moves::default();
+        let error = install_staged_member(
+            &operations,
+            |_, _| Err(std::io::ErrorKind::PermissionDenied.into()),
+            record(&moves, "copy"),
+        )
+        .expect_err("install must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(moves.into_inner().is_empty());
+    }
+
+    #[test]
+    fn a_failed_copy_across_volumes_fails_the_install_without_a_second_rename() {
+        let operations = first_operations();
+        let renames = std::cell::Cell::new(0_u32);
+        let error = install_staged_member(
+            &operations,
+            |_, _| {
+                renames.set(renames.get() + 1);
+                Err(std::io::ErrorKind::CrossesDevices.into())
+            },
+            |_, _| Err(std::io::ErrorKind::StorageFull.into()),
+        )
+        .expect_err("install must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(renames.get(), 1);
     }
 
     #[test]
