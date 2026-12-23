@@ -263,6 +263,26 @@ pub fn portable_replacement_rollback_operations(
     rollback
 }
 
+/// The copies beside installed paths that a rolled-back replacement leaves
+/// behind, for the helper to remove once the rollback has succeeded.
+///
+/// A completed member that was installed from a copy is renamed back to that
+/// copy by the rollback. The member that failed to install may have left a
+/// whole or partial copy. Each path is [`staged_copy_path`] of an installed
+/// path, never the installed path, its backup, or anything in the staging
+/// directory.
+pub fn staged_copies_left_behind(
+    completed: &[PortableReplacementOperations],
+    backup_only: Option<&PortableReplacementOperations>,
+) -> Vec<PathBuf> {
+    let returned_to_copy = completed
+        .iter()
+        .filter(|operation| operation.install_from == staged_copy_path(&operation.install_to))
+        .map(|operation| operation.install_from.clone());
+    let failed = backup_only.map(|operation| staged_copy_path(&operation.install_to));
+    returned_to_copy.chain(failed).collect()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MsiHelperJournalTransition {
     Restarting,
@@ -812,6 +832,37 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn a_rollback_leaves_only_copies_beside_installed_paths_to_remove() {
+        let plan = portable_plan();
+        let operations = plan
+            .replace
+            .iter()
+            .map(|replacement| portable_replacement_operations(replacement, &plan.backup_suffix))
+            .collect::<Vec<_>>();
+        // Renamed straight from staging: the rollback returns it there, so
+        // nothing beside the installed path is left.
+        assert!(staged_copies_left_behind(&operations[..1], None).is_empty());
+
+        let first_copy = staged_copy_path(&operations[0].install_to);
+        let installed_from_copy = PortableReplacementOperations {
+            install_from: first_copy.clone(),
+            ..operations[0].clone()
+        };
+        let left = staged_copies_left_behind(&[installed_from_copy], Some(&operations[1]));
+        assert_eq!(
+            left,
+            vec![first_copy, staged_copy_path(&operations[1].install_to)]
+        );
+        for path in &left {
+            for operation in &operations {
+                assert_ne!(path, &operation.install_to);
+                assert_ne!(path, &operation.retain_backup_to);
+                assert_ne!(path, &operation.install_from);
+            }
+        }
     }
 
     #[test]

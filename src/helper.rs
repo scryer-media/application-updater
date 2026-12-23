@@ -352,7 +352,7 @@ fn rollback_replacements(
     completed: &[crate::helper_plan::PortableReplacementOperations],
     backup_only: Option<&crate::helper_plan::PortableReplacementOperations>,
 ) -> Result<(), String> {
-    use crate::helper_plan::portable_replacement_rollback_operations;
+    use crate::helper_plan::{portable_replacement_rollback_operations, staged_copies_left_behind};
 
     let mut errors = Vec::new();
     for (from, to) in portable_replacement_rollback_operations(completed, backup_only) {
@@ -361,6 +361,12 @@ fn rollback_replacements(
         }
     }
     if errors.is_empty() {
+        // Every installed path holds its previous executable again, so the
+        // copies made beside them are no longer needed. Only after a clean
+        // rollback: a failed one leaves everything in place for recovery.
+        for copy in staged_copies_left_behind(completed, backup_only) {
+            let _ = std::fs::remove_file(copy);
+        }
         Ok(())
     } else {
         Err(format!("rollback failed: {}", errors.join("; ")))
