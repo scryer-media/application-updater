@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -29,8 +29,8 @@ pub struct ApplicationUpgradeJournal {
     pub backup_paths: Vec<PathBuf>,
     pub phase: String,
     pub helper_error: Option<String>,
-    #[serde(default)]
-    pub written_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "written_at_text")]
+    pub written_at: Option<Timestamp>,
     /// Whether this run replaced a macOS application bundle rather than an
     /// executable. Additive and defaulted: a journal written before bundle
     /// upgrades existed reads as `false`, which is exactly what it was.
@@ -204,6 +204,58 @@ pub fn remove_dir_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// The journal's spelling of `written_at`.
+///
+/// Journals outlive the process that wrote them and are read by other
+/// versions of this crate, so the text stays what it has always been: UTC
+/// with a `Z`, and a fraction of no, three, six or nine digits, whichever is
+/// the shortest that loses nothing.
+mod written_at_text {
+    use jiff::Timestamp;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn text(at: Timestamp) -> String {
+        let civil = jiff::tz::Offset::UTC.to_datetime(at);
+        let nanos = civil.subsec_nanosecond();
+        let fraction = if nanos == 0 {
+            String::new()
+        } else if nanos % 1_000_000 == 0 {
+            format!(".{:03}", nanos / 1_000_000)
+        } else if nanos % 1_000 == 0 {
+            format!(".{:06}", nanos / 1_000)
+        } else {
+            format!(".{nanos:09}")
+        };
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{fraction}Z",
+            civil.year(),
+            civil.month(),
+            civil.day(),
+            civil.hour(),
+            civil.minute(),
+            civil.second(),
+        )
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        at: &Option<Timestamp>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match at {
+            Some(at) => serializer.serialize_some(&text(*at)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Timestamp>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|text| text.parse::<Timestamp>().map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,7 +278,7 @@ mod tests {
             )],
             phase: phases::RESTARTING.to_string(),
             helper_error: None,
-            written_at: Some(Utc::now()),
+            written_at: Some(Timestamp::now()),
             macos_bundle_upgrade: false,
             staging_dir: None,
         };
@@ -281,7 +333,7 @@ mod tests {
             )],
             phase: phases::RESTARTING.to_string(),
             helper_error: None,
-            written_at: Some(Utc::now()),
+            written_at: Some(Timestamp::now()),
             macos_bundle_upgrade: true,
             staging_dir: Some(PathBuf::from("/Applications/.exampleapp-upgrade-new-1.2.3")),
         };
@@ -305,7 +357,7 @@ mod tests {
             )],
             phase: phases::RESTARTING.to_string(),
             helper_error: None,
-            written_at: Some(Utc::now()),
+            written_at: Some(Timestamp::now()),
             macos_bundle_upgrade: false,
             staging_dir: None,
         };
@@ -328,5 +380,28 @@ mod tests {
         );
         assert_eq!(updated.run_id, journal.run_id);
         assert_eq!(updated.written_at, journal.written_at);
+    }
+    #[test]
+    fn written_at_keeps_its_spelling() {
+        for (seconds, nanos, text) in [
+            (1_787_572_800, 0, "2026-08-24T12:00:00Z"),
+            (1_787_572_800, 500_000_000, "2026-08-24T12:00:00.500Z"),
+            (1_787_572_800, 123_456_000, "2026-08-24T12:00:00.123456Z"),
+            (1_787_572_800, 123_456_789, "2026-08-24T12:00:00.123456789Z"),
+            (0, 1_000_000, "1970-01-01T00:00:00.001Z"),
+        ] {
+            let at = jiff::Timestamp::new(seconds, nanos).expect("in range");
+            assert_eq!(super::written_at_text::text(at), text);
+            assert_eq!(text.parse::<jiff::Timestamp>().ok(), Some(at), "{text}");
+        }
+        // Spellings other writers of this file have used.
+        for text in [
+            "2026-08-24T12:00:00+00:00",
+            "2026-08-24T12:00:00.5Z",
+            "2026-08-24T06:00:00-06:00",
+        ] {
+            let read: Option<jiff::Timestamp> = text.parse().ok();
+            assert_eq!(read.map(|at| at.as_second()), Some(1_787_572_800), "{text}");
+        }
     }
 }

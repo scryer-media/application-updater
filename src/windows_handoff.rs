@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::helper_plan::{
     ApplicationUpgradeHelperMode, ApplicationUpgradeHelperOwner, ApplicationUpgradeHelperPlan,
@@ -40,7 +40,7 @@ pub struct WindowsUpgradeHandoffInput<'a> {
     pub direct_relaunch_args: &'a [String],
     pub direct_relaunch_cwd: &'a Path,
     pub current_version: &'a str,
-    pub written_at: DateTime<Utc>,
+    pub written_at: Timestamp,
 }
 
 /// The durable journal, the helper plan, and the phase the host should report.
@@ -351,7 +351,7 @@ mod tests {
             windows_member("bin/exampleapp.exe", 1),
             windows_member("bin/exampleapp-tray.exe", 1),
         ]);
-        let written_at = Utc::now();
+        let written_at = Timestamp::now();
 
         for (installation_kind, tray_supervised) in [
             (InstallationKind::Portable, false),
