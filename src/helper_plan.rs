@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::ProductDescriptor;
@@ -403,8 +403,8 @@ pub fn helper_wait_remaining(elapsed: Duration, budget: Duration) -> Option<Dura
 
 /// Whether a reboot-required journal can be completed on this boot.
 pub fn reboot_required_completion_allowed(
-    written_at: Option<DateTime<Utc>>,
-    boot_time: Option<DateTime<Utc>>,
+    written_at: Option<Timestamp>,
+    boot_time: Option<Timestamp>,
     expected_version_booted: bool,
     expected_executable_booted: bool,
 ) -> bool {
@@ -440,8 +440,8 @@ pub enum RebootRequiredOutcome {
 /// path keeps waiting too: that is the existing completion rule, and it is not
 /// evidence that the install failed.
 pub fn reboot_required_outcome(
-    written_at: Option<DateTime<Utc>>,
-    boot_time: Option<DateTime<Utc>>,
+    written_at: Option<Timestamp>,
+    boot_time: Option<Timestamp>,
     expected_version_booted: bool,
     expected_executable_booted: bool,
 ) -> RebootRequiredOutcome {
@@ -467,7 +467,6 @@ pub fn path_is_within(path: &Path, root: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::product::test_product::EXAMPLEAPP;
-    use chrono::TimeZone;
 
     fn portable_plan() -> ApplicationUpgradeHelperPlan {
         ApplicationUpgradeHelperPlan {
@@ -898,9 +897,9 @@ mod tests {
 
     #[test]
     fn a_restart_that_brought_back_another_version_means_the_install_never_happened() {
-        let written_at = Utc.with_ymd_and_hms(2026, 8, 24, 12, 0, 0).single();
-        let rebooted = Utc.with_ymd_and_hms(2026, 8, 24, 12, 1, 0).single();
-        let not_rebooted = Utc.with_ymd_and_hms(2026, 8, 24, 11, 59, 0).single();
+        let written_at = "2026-08-24T12:00:00Z".parse::<Timestamp>().ok();
+        let rebooted = "2026-08-24T12:01:00Z".parse::<Timestamp>().ok();
+        let not_rebooted = "2026-08-24T11:59:00Z".parse::<Timestamp>().ok();
         assert_eq!(
             reboot_required_outcome(written_at, rebooted, false, true),
             RebootRequiredOutcome::NotInstalled
@@ -943,9 +942,9 @@ mod tests {
 
     #[test]
     fn reboot_completion_requires_a_boot_after_the_journal_write() {
-        let written_at = Utc.with_ymd_and_hms(2026, 8, 24, 12, 0, 0).single();
-        let rebooted = Utc.with_ymd_and_hms(2026, 8, 24, 12, 1, 0).single();
-        let not_rebooted = Utc.with_ymd_and_hms(2026, 8, 24, 11, 59, 0).single();
+        let written_at = "2026-08-24T12:00:00Z".parse::<Timestamp>().ok();
+        let rebooted = "2026-08-24T12:01:00Z".parse::<Timestamp>().ok();
+        let not_rebooted = "2026-08-24T11:59:00Z".parse::<Timestamp>().ok();
         assert!(reboot_required_completion_allowed(
             written_at, rebooted, true, true
         ));
