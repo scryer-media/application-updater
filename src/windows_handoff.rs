@@ -191,7 +191,7 @@ pub fn windows_portable_replacements(
                         .file_name()
                         .is_some_and(|name| name == filename)
                 })
-                .ok_or_else(|| ArchiveFault::MissingWindowsExecutable { filename })?;
+                .ok_or(ArchiveFault::MissingWindowsExecutable { filename })?;
             Ok(ApplicationUpgradeHelperReplacement {
                 from_staged: extracted_dir.join(&member.path),
                 to_install: install_dir.join(filename),
