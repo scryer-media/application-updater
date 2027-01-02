@@ -16,15 +16,66 @@ pub enum InstallationOs {
     Other,
 }
 
+/// The distribution package an installation's environment marker names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DistributionPackage {
+    Docker,
+    Homebrew,
+    /// A package this build does not know, kept as it was read.
+    Other(String),
+}
+
+impl DistributionPackage {
+    /// Read the marker, ignoring surrounding whitespace and ASCII case.
+    pub fn from_marker(marker: &str) -> Self {
+        let name = marker.trim();
+        if name.eq_ignore_ascii_case("docker") {
+            Self::Docker
+        } else if name.eq_ignore_ascii_case("homebrew") {
+            Self::Homebrew
+        } else {
+            Self::Other(marker.to_string())
+        }
+    }
+}
+
+/// The `DistributionOwner` a Windows installer recorded for the product.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WindowsDistributionOwner {
+    Winget,
+    Msi,
+    /// The value is present and blank: it names no owner, and it is not an
+    /// installation that predates the value either.
+    Blank,
+    /// An owner this build does not know, kept as it was read.
+    Other(String),
+}
+
+impl WindowsDistributionOwner {
+    /// Read the registry value, ignoring surrounding whitespace and ASCII case.
+    pub fn from_registry(value: &str) -> Self {
+        let owner = value.trim();
+        if owner.is_empty() {
+            Self::Blank
+        } else if owner.eq_ignore_ascii_case("winget") {
+            Self::Winget
+        } else if owner.eq_ignore_ascii_case("msi") {
+            Self::Msi
+        } else {
+            Self::Other(value.to_string())
+        }
+    }
+}
+
 /// Plain startup evidence used to assess whether in-app upgrades are available.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InstallationEvidence {
-    /// Raw disable-self-upgrade environment marker, when set.
+    /// Whether the disable-self-upgrade environment marker is switched on.
     /// (`ProductDescriptor::disable_self_upgrade_env`.)
-    pub disable_self_upgrade: Option<String>,
-    /// Raw distribution-package environment marker, when set.
+    pub disable_self_upgrade: bool,
+    /// Distribution-package environment marker, when set.
     /// (`ProductDescriptor::package_env`.)
-    pub package: Option<String>,
+    pub package: Option<DistributionPackage>,
     /// Executable path, when it can be resolved.
     pub executable_path: Option<PathBuf>,
     /// Whether the executable directory accepted a create-and-delete probe.
@@ -38,7 +89,7 @@ pub struct InstallationEvidence {
     /// Whether Task Scheduler directly launched the Windows process.
     pub windows_task_scheduler_parent: bool,
     /// `DistributionOwner` from the product's machine registry key, when present.
-    pub windows_distribution_owner: Option<String>,
+    pub windows_distribution_owner: Option<WindowsDistributionOwner>,
     /// Whether the executable path is contained by Program Files.
     pub windows_executable_under_program_files: bool,
     /// Whether the legacy product machine registry key exists.
@@ -144,18 +195,18 @@ impl Default for InstallationAssessment {
 
 /// Classify an installation from startup evidence using upgrade-safety precedence.
 pub fn classify_installation(evidence: &InstallationEvidence) -> InstallationAssessment {
-    if env_marker_enabled(evidence.disable_self_upgrade.as_deref()) {
+    if evidence.disable_self_upgrade {
         return operator_assessment(
             InstallationKind::Disabled,
             EligibilityReason::DisabledByOperator,
         );
     }
 
-    if package_is(evidence.package.as_deref(), "docker") || evidence.docker_env_present {
+    if evidence.package == Some(DistributionPackage::Docker) || evidence.docker_env_present {
         return operator_assessment(InstallationKind::Docker, EligibilityReason::ManagedByDocker);
     }
 
-    if package_is(evidence.package.as_deref(), "homebrew") || is_homebrew_layout(evidence) {
+    if evidence.package == Some(DistributionPackage::Homebrew) || is_homebrew_layout(evidence) {
         return operator_assessment(
             InstallationKind::Homebrew,
             EligibilityReason::ManagedByHomebrew,
@@ -171,35 +222,30 @@ pub fn classify_installation(evidence: &InstallationEvidence) -> InstallationAss
         );
     }
 
-    if evidence.os == InstallationOs::Windows
-        && package_is(evidence.windows_distribution_owner.as_deref(), "winget")
-    {
-        return operator_assessment(InstallationKind::Winget, EligibilityReason::ManagedByWinget);
-    }
-
-    if evidence.os == InstallationOs::Windows
-        && (package_is(evidence.windows_distribution_owner.as_deref(), "msi")
-            || (evidence.windows_distribution_owner.is_none()
-                && evidence.windows_legacy_msi_registry_key_exists
-                && evidence.windows_executable_under_program_files))
-    {
-        return in_app_assessment(InstallationKind::DirectMsi, evidence.tray_supervised);
-    }
-
-    if evidence.os == InstallationOs::Windows
-        && evidence
-            .windows_distribution_owner
-            .as_deref()
-            .is_some_and(|owner| {
-                !owner.trim().is_empty()
-                    && !package_is(Some(owner), "winget")
-                    && !package_is(Some(owner), "msi")
-            })
-    {
-        return operator_assessment(
-            InstallationKind::Unsupported,
-            EligibilityReason::UnsupportedLayout,
-        );
+    if evidence.os == InstallationOs::Windows {
+        match &evidence.windows_distribution_owner {
+            Some(WindowsDistributionOwner::Winget) => {
+                return operator_assessment(
+                    InstallationKind::Winget,
+                    EligibilityReason::ManagedByWinget,
+                );
+            }
+            Some(WindowsDistributionOwner::Msi) => {
+                return in_app_assessment(InstallationKind::DirectMsi, evidence.tray_supervised);
+            }
+            Some(WindowsDistributionOwner::Other(_)) => {
+                return operator_assessment(
+                    InstallationKind::Unsupported,
+                    EligibilityReason::UnsupportedLayout,
+                );
+            }
+            None if evidence.windows_legacy_msi_registry_key_exists
+                && evidence.windows_executable_under_program_files =>
+            {
+                return in_app_assessment(InstallationKind::DirectMsi, evidence.tray_supervised);
+            }
+            None | Some(WindowsDistributionOwner::Blank) => {}
+        }
     }
 
     // A macOS .app is a signed, self-contained bundle: replacing individual
@@ -251,14 +297,6 @@ pub fn classify_installation(evidence: &InstallationEvidence) -> InstallationAss
         EligibilityReason::UnsupportedLayout
     };
     operator_assessment(InstallationKind::Unsupported, reason)
-}
-
-fn env_marker_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
-
-fn package_is(value: Option<&str>, expected: &str) -> bool {
-    value.is_some_and(|value| value.trim().eq_ignore_ascii_case(expected))
 }
 
 /// Whether the executable sits in `…/<Something>.app/Contents/MacOS/`, which is
@@ -496,14 +534,14 @@ mod tests {
     #[test]
     fn managed_evidence_precedes_an_eligible_app_bundle() {
         let mut disabled = bundle_evidence();
-        disabled.disable_self_upgrade = Some("1".to_string());
+        disabled.disable_self_upgrade = true;
         assert_eq!(
             classify_installation(&disabled).kind,
             InstallationKind::Disabled
         );
 
         let mut homebrew = bundle_evidence();
-        homebrew.package = Some("homebrew".to_string());
+        homebrew.package = Some(DistributionPackage::Homebrew);
         assert_eq!(
             classify_installation(&homebrew).kind,
             InstallationKind::Homebrew
@@ -547,7 +585,7 @@ mod tests {
 
         let mut direct_msi = evidence();
         direct_msi.os = InstallationOs::Windows;
-        direct_msi.windows_distribution_owner = Some("msi".to_string());
+        direct_msi.windows_distribution_owner = Some(WindowsDistributionOwner::Msi);
         assert_assessment(
             direct_msi,
             InstallationKind::DirectMsi,
@@ -557,7 +595,7 @@ mod tests {
         );
 
         let mut docker = evidence();
-        docker.package = Some("docker".to_string());
+        docker.package = Some(DistributionPackage::Docker);
         assert_assessment(
             docker,
             InstallationKind::Docker,
@@ -567,7 +605,7 @@ mod tests {
         );
 
         let mut homebrew = evidence();
-        homebrew.package = Some("homebrew".to_string());
+        homebrew.package = Some(DistributionPackage::Homebrew);
         assert_assessment(
             homebrew,
             InstallationKind::Homebrew,
@@ -578,7 +616,7 @@ mod tests {
 
         let mut winget = evidence();
         winget.os = InstallationOs::Windows;
-        winget.windows_distribution_owner = Some("winget".to_string());
+        winget.windows_distribution_owner = Some(WindowsDistributionOwner::Winget);
         assert_assessment(
             winget,
             InstallationKind::Winget,
@@ -610,7 +648,7 @@ mod tests {
         );
 
         let mut disabled = evidence();
-        disabled.disable_self_upgrade = Some("true".to_string());
+        disabled.disable_self_upgrade = true;
         assert_assessment(
             disabled,
             InstallationKind::Disabled,
@@ -635,7 +673,8 @@ mod tests {
     fn classifies_whitespace_padded_windows_distribution_owner() {
         let mut direct_msi = evidence();
         direct_msi.os = InstallationOs::Windows;
-        direct_msi.windows_distribution_owner = Some("  msi  ".to_string());
+        direct_msi.windows_distribution_owner =
+            Some(WindowsDistributionOwner::from_registry("  msi  "));
         assert_assessment(
             direct_msi,
             InstallationKind::DirectMsi,
@@ -672,8 +711,8 @@ mod tests {
     #[test]
     fn managed_evidence_precedes_writable_portable_layout() {
         let mut disabled = evidence();
-        disabled.disable_self_upgrade = Some("1".to_string());
-        disabled.package = Some("docker".to_string());
+        disabled.disable_self_upgrade = true;
+        disabled.package = Some(DistributionPackage::Docker);
         assert_eq!(
             classify_installation(&disabled).kind,
             InstallationKind::Disabled
@@ -687,7 +726,7 @@ mod tests {
         );
 
         let mut docker_before_homebrew = evidence();
-        docker_before_homebrew.package = Some("homebrew".to_string());
+        docker_before_homebrew.package = Some(DistributionPackage::Homebrew);
         docker_before_homebrew.docker_env_present = true;
         assert_eq!(
             classify_installation(&docker_before_homebrew).kind,
@@ -703,7 +742,7 @@ mod tests {
 
         let mut homebrew_before_session_zero = evidence();
         homebrew_before_session_zero.os = InstallationOs::Windows;
-        homebrew_before_session_zero.package = Some("homebrew".to_string());
+        homebrew_before_session_zero.package = Some(DistributionPackage::Homebrew);
         homebrew_before_session_zero.windows_session_zero = true;
         assert_eq!(
             classify_installation(&homebrew_before_session_zero).kind,
@@ -755,7 +794,7 @@ mod tests {
         let mut evidence = evidence();
         evidence.os = InstallationOs::Windows;
         evidence.windows_session_zero = true;
-        evidence.windows_distribution_owner = Some("msi".to_string());
+        evidence.windows_distribution_owner = Some(WindowsDistributionOwner::Msi);
         assert_eq!(
             classify_installation(&evidence).kind,
             InstallationKind::WindowsSupervised
@@ -766,7 +805,7 @@ mod tests {
     fn winget_owner_precedes_legacy_msi_evidence() {
         let mut evidence = evidence();
         evidence.os = InstallationOs::Windows;
-        evidence.windows_distribution_owner = Some("winget".to_string());
+        evidence.windows_distribution_owner = Some(WindowsDistributionOwner::Winget);
         evidence.windows_legacy_msi_registry_key_exists = true;
         evidence.windows_executable_under_program_files = true;
         assert_eq!(
@@ -794,7 +833,8 @@ mod tests {
         );
 
         let mut explicit_owner = evidence;
-        explicit_owner.windows_distribution_owner = Some("other".to_string());
+        explicit_owner.windows_distribution_owner =
+            Some(WindowsDistributionOwner::from_registry("other"));
         assert_eq!(
             classify_installation(&explicit_owner).kind,
             InstallationKind::Unsupported
@@ -802,10 +842,56 @@ mod tests {
     }
 
     #[test]
+    fn markers_are_read_once_ignoring_case_and_padding() {
+        for (marker, package) in [
+            ("docker", DistributionPackage::Docker),
+            (" Docker ", DistributionPackage::Docker),
+            ("HOMEBREW", DistributionPackage::Homebrew),
+            ("flatpak", DistributionPackage::Other("flatpak".to_string())),
+            ("", DistributionPackage::Other(String::new())),
+        ] {
+            assert_eq!(DistributionPackage::from_marker(marker), package);
+        }
+        for (value, owner) in [
+            ("WinGet", WindowsDistributionOwner::Winget),
+            ("\tmsi", WindowsDistributionOwner::Msi),
+            ("  ", WindowsDistributionOwner::Blank),
+            (
+                "future",
+                WindowsDistributionOwner::Other("future".to_string()),
+            ),
+        ] {
+            assert_eq!(WindowsDistributionOwner::from_registry(value), owner);
+        }
+    }
+
+    /// A blank owner names nobody, and it is not an installation that predates
+    /// the value: it is judged by its layout alone.
+    #[test]
+    fn a_blank_distribution_owner_is_judged_by_its_layout() {
+        let mut blank = evidence();
+        blank.os = InstallationOs::Windows;
+        blank.windows_distribution_owner = Some(WindowsDistributionOwner::Blank);
+        blank.windows_legacy_msi_registry_key_exists = true;
+        blank.windows_executable_under_program_files = true;
+        assert_eq!(
+            classify_installation(&blank).kind,
+            InstallationKind::Portable
+        );
+        blank.executable_dir_writable = false;
+        assert_eq!(
+            classify_installation(&blank).reason,
+            EligibilityReason::InstallDirNotWritable
+        );
+    }
+
+    #[test]
     fn unknown_distribution_owner_is_operator_managed() {
         let mut evidence = evidence();
         evidence.os = InstallationOs::Windows;
-        evidence.windows_distribution_owner = Some("future-msi-channel".to_string());
+        evidence.windows_distribution_owner = Some(WindowsDistributionOwner::from_registry(
+            "future-msi-channel",
+        ));
         assert_assessment(
             evidence,
             InstallationKind::Unsupported,

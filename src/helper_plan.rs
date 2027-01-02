@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::ProductDescriptor;
+use crate::fault::{HelperPlanFault, InstallerFault, WriteProbeFault};
 
 /// Total budget the helper may spend waiting for the previous process tree to
 /// exit and for the installed executables to be released.
@@ -82,12 +83,11 @@ pub struct ApplicationUpgradeHelperRelaunch {
 }
 
 impl ApplicationUpgradeHelperPlan {
-    pub fn validate(&self, product: &ProductDescriptor) -> Result<(), String> {
+    pub fn validate(&self, product: &ProductDescriptor) -> Result<(), HelperPlanFault> {
         if self.schema != product.helper_plan_schema {
-            return Err(format!(
-                "unsupported upgrade helper plan schema '{}'",
-                self.schema
-            ));
+            return Err(HelperPlanFault::UnsupportedSchema {
+                schema: self.schema.clone(),
+            });
         }
         if self.journal_path.as_os_str().is_empty()
             || self.install_dir.as_os_str().is_empty()
@@ -96,33 +96,27 @@ impl ApplicationUpgradeHelperPlan {
             || self.expected_version.trim().is_empty()
             || self.expected_tag.trim().is_empty()
         {
-            return Err(
-                "upgrade helper plan contains an empty required path or version".to_string(),
-            );
+            return Err(HelperPlanFault::EmptyRequiredField);
         }
         if !self.backup_suffix.starts_with(".pre-upgrade-")
             || self.backup_suffix.contains('/')
             || self.backup_suffix.contains('\\')
         {
-            return Err("upgrade helper plan has an unsafe backup suffix".to_string());
+            return Err(HelperPlanFault::UnsafeBackupSuffix);
         }
         if self.owner == ApplicationUpgradeHelperOwner::Tray && self.tray_shutdown_program.is_none()
         {
-            return Err(
-                "tray-owned upgrade helper plan requires a tray shutdown program".to_string(),
-            );
+            return Err(HelperPlanFault::NoTrayShutdownProgram);
         }
 
         match self.mode {
             ApplicationUpgradeHelperMode::Portable => {
-                let staged_dir = self.staged_dir.as_deref().ok_or_else(|| {
-                    "portable upgrade helper plan requires staged_dir".to_string()
-                })?;
+                let staged_dir = self
+                    .staged_dir
+                    .as_deref()
+                    .ok_or(HelperPlanFault::NoStagedDirectory)?;
                 if self.msi_path.is_some() || self.replace.len() != 2 {
-                    return Err(
-                        "portable upgrade helper plan requires exactly two replacements and no MSI"
-                            .to_string(),
-                    );
+                    return Err(HelperPlanFault::PortableShape);
                 }
                 let mut names = self
                     .replace
@@ -131,39 +125,31 @@ impl ApplicationUpgradeHelperPlan {
                         if !replacement.from_staged.starts_with(staged_dir)
                             || replacement.to_install.parent() != Some(self.install_dir.as_path())
                         {
-                            return Err(
-                                "portable upgrade helper plan has a replacement outside its declared directories"
-                                    .to_string(),
-                            );
+                            return Err(HelperPlanFault::ReplacementOutsideDirectories);
                         }
                         replacement
                             .to_install
                             .file_name()
                             .and_then(|name| name.to_str())
-                            .ok_or_else(|| {
-                                "portable upgrade helper plan has an invalid replacement name"
-                                    .to_string()
-                            })
+                            .ok_or(HelperPlanFault::InvalidReplacementName)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 names.sort_unstable();
                 let mut expected = product.windows_replacement_executables();
                 expected.sort_unstable();
                 if names != expected {
-                    return Err(format!(
-                        "portable upgrade helper plan must replace {} and {}",
-                        product.windows_server_executable, product.windows_tray_executable
-                    ));
+                    return Err(HelperPlanFault::UnexpectedReplacements {
+                        server: product.windows_server_executable,
+                        tray: product.windows_tray_executable,
+                    });
                 }
             }
             ApplicationUpgradeHelperMode::Msi => {
                 if self.staged_dir.is_some() || !self.replace.is_empty() {
-                    return Err(
-                        "MSI upgrade helper plan must not contain staged replacements".to_string(),
-                    );
+                    return Err(HelperPlanFault::MsiWithReplacements);
                 }
                 if self.msi_path.is_none() {
-                    return Err("MSI upgrade helper plan requires msi_path".to_string());
+                    return Err(HelperPlanFault::NoInstallerPath);
                 }
             }
         }
@@ -287,17 +273,35 @@ pub fn staged_copies_left_behind(
 pub enum MsiHelperJournalTransition {
     Restarting,
     RebootRequired,
-    HelperError(String),
+    HelperError(InstallerFault),
+}
+
+/// What a Windows installer or UAC status code says about the install.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InstallerExit {
+    Succeeded,
+    /// `ERROR_SUCCESS_REBOOT_REQUIRED`.
+    RebootRequired,
+    /// `ERROR_CANCELLED`: the elevation prompt was refused, so the installer
+    /// never started.
+    ElevationDeclined,
+    Failed(u32),
+}
+
+impl InstallerExit {
+    const fn from_code(code: u32) -> Self {
+        match code {
+            0 => Self::Succeeded,
+            3010 => Self::RebootRequired,
+            1223 => Self::ElevationDeclined,
+            code => Self::Failed(code),
+        }
+    }
 }
 
 /// Translate the Windows installer/UAC status into the durable journal state.
 pub fn msi_exit_code_transition(code: u32) -> MsiHelperJournalTransition {
-    match code {
-        0 => MsiHelperJournalTransition::Restarting,
-        3010 => MsiHelperJournalTransition::RebootRequired,
-        1223 => MsiHelperJournalTransition::HelperError("elevation was declined".to_string()),
-        code => MsiHelperJournalTransition::HelperError(format!("installer exit code {code}")),
-    }
+    msi_exit_code_transition_with_log(code, None)
 }
 
 /// [`msi_exit_code_transition`], naming the installer's verbose log in every
@@ -307,15 +311,30 @@ pub fn msi_exit_code_transition_with_log(
     code: u32,
     log_path: Option<&Path>,
 ) -> MsiHelperJournalTransition {
-    match (msi_exit_code_transition(code), log_path) {
-        (MsiHelperJournalTransition::HelperError(message), Some(log_path)) if code != 1223 => {
-            MsiHelperJournalTransition::HelperError(format!(
-                "{message}; installer log: {}",
-                log_path.display()
-            ))
+    match InstallerExit::from_code(code) {
+        InstallerExit::Succeeded => MsiHelperJournalTransition::Restarting,
+        InstallerExit::RebootRequired => MsiHelperJournalTransition::RebootRequired,
+        InstallerExit::ElevationDeclined => {
+            MsiHelperJournalTransition::HelperError(InstallerFault::ElevationDeclined)
         }
-        (transition, _) => transition,
+        InstallerExit::Failed(code) => {
+            MsiHelperJournalTransition::HelperError(InstallerFault::ExitCode {
+                code,
+                log_path: log_path.map(Path::to_path_buf),
+            })
+        }
     }
+}
+
+/// The journal state for an elevated installer that could not be launched.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn msi_launch_error_transition(win32_error: u32) -> MsiHelperJournalTransition {
+    MsiHelperJournalTransition::HelperError(match InstallerExit::from_code(win32_error) {
+        InstallerExit::ElevationDeclined => InstallerFault::ElevationDeclined,
+        InstallerExit::Succeeded | InstallerExit::RebootRequired | InstallerExit::Failed(_) => {
+            InstallerFault::Launch { win32_error }
+        }
+    })
 }
 
 /// The `msiexec` arguments the helper runs an install with: a basic-UI
@@ -331,7 +350,10 @@ pub fn msiexec_install_parameters(msi_path: &Path, log_path: Option<&Path>) -> S
 
 /// Whether an installer exit code represents a successful installation.
 pub fn msi_install_succeeded(code: u32) -> bool {
-    matches!(code, 0 | 3010)
+    match InstallerExit::from_code(code) {
+        InstallerExit::Succeeded | InstallerExit::RebootRequired => true,
+        InstallerExit::ElevationDeclined | InstallerExit::Failed(_) => false,
+    }
 }
 
 /// Whether the helper must re-register the per-user tray Run value.
@@ -365,11 +387,8 @@ pub enum WriteProbeOutcome {
     /// The file is being shared by a process that is still exiting; retry.
     Retry,
     /// The helper will never be allowed to write this file; fail immediately.
-    Fatal(&'static str),
+    Fatal(WriteProbeFault),
 }
-
-/// Message reported when the helper lacks write permission on the installation.
-pub const WRITE_PROBE_PERMISSION_DENIED: &str = "no write permission for installed executables";
 
 /// Classify a failed write probe so a permanent denial is not retried for a minute.
 ///
@@ -381,7 +400,7 @@ pub fn classify_write_probe_error(
     raw_os_error: Option<i32>,
 ) -> WriteProbeOutcome {
     if kind == std::io::ErrorKind::PermissionDenied || raw_os_error == Some(5) {
-        return WriteProbeOutcome::Fatal(WRITE_PROBE_PERMISSION_DENIED);
+        return WriteProbeOutcome::Fatal(WriteProbeFault::PermissionDenied);
     }
     WriteProbeOutcome::Retry
 }
@@ -522,11 +541,43 @@ mod tests {
     fn helper_plan_rejects_invalid_mode_specific_fields() {
         let mut plan = portable_plan();
         plan.replace.pop();
-        assert!(plan.validate(&EXAMPLEAPP).is_err());
+        assert_eq!(
+            plan.validate(&EXAMPLEAPP),
+            Err(HelperPlanFault::PortableShape)
+        );
 
         let mut plan = portable_plan();
         plan.backup_suffix = "../escape".to_string();
-        assert!(plan.validate(&EXAMPLEAPP).is_err());
+        assert_eq!(
+            plan.validate(&EXAMPLEAPP),
+            Err(HelperPlanFault::UnsafeBackupSuffix)
+        );
+    }
+
+    /// Plans as release 0.1.7 writes them: they read back and are written again
+    /// byte for byte.
+    #[test]
+    fn plans_from_an_earlier_release_are_read_and_rewritten_unchanged() {
+        for text in [
+            r#"{"schema":"exampleapp.upgrade.helper-plan.v1","mode":"portable","owner":"tray","journal_path":"C:/data/journal.json","staged_dir":"C:/data/staging/extracted","install_dir":"C:/ExampleApp","wait_process_ids":[4242],"replace":[{"from_staged":"C:/data/staging/extracted/exampleapp.exe","to_install":"C:/ExampleApp/exampleapp.exe"},{"from_staged":"C:/data/staging/extracted/exampleapp-tray.exe","to_install":"C:/ExampleApp/exampleapp-tray.exe"}],"backup_suffix":".pre-upgrade-1.2.3","relaunch":{"program":"C:/ExampleApp/exampleapp-tray.exe","args":["--login-start"],"cwd":"C:/ExampleApp"},"tray_shutdown_program":"C:/ExampleApp/exampleapp-tray.exe","expected_version":"1.2.4","expected_tag":"v1.2.4"}"#,
+            r#"{"schema":"exampleapp.upgrade.helper-plan.v1","mode":"msi","owner":"direct","journal_path":"C:/data/journal.json","msi_path":"C:/data/staging/artifact","install_dir":"C:/ExampleApp","wait_process_ids":[4242],"replace":[],"backup_suffix":".pre-upgrade-1.2.3","relaunch":{"program":"C:/ExampleApp/exampleapp-tray.exe","args":["--login-start"],"cwd":"C:/ExampleApp"},"expected_version":"1.2.4","expected_tag":"v1.2.4"}"#,
+        ] {
+            let plan: ApplicationUpgradeHelperPlan = serde_json::from_str(text).expect("read plan");
+            plan.validate(&EXAMPLEAPP).expect("valid plan");
+            assert_eq!(serde_json::to_string(&plan).expect("write plan"), text);
+        }
+    }
+
+    #[test]
+    fn launch_failures_are_not_reported_as_installer_exit_codes() {
+        assert_eq!(
+            msi_launch_error_transition(1223),
+            MsiHelperJournalTransition::HelperError(InstallerFault::ElevationDeclined)
+        );
+        assert_eq!(
+            msi_launch_error_transition(2),
+            MsiHelperJournalTransition::HelperError(InstallerFault::Launch { win32_error: 2 })
+        );
     }
 
     #[test]
@@ -581,7 +632,7 @@ mod tests {
     fn access_denied_write_probes_are_fatal_while_sharing_violations_retry() {
         assert_eq!(
             classify_write_probe_error(std::io::ErrorKind::PermissionDenied, Some(5)),
-            WriteProbeOutcome::Fatal(WRITE_PROBE_PERMISSION_DENIED)
+            WriteProbeOutcome::Fatal(WriteProbeFault::PermissionDenied)
         );
         // Windows reports a sharing violation (os error 32) through a kind that
         // is not PermissionDenied; that is the only case worth retrying.
@@ -596,7 +647,7 @@ mod tests {
         // A permission denial without a raw os error is still fatal.
         assert_eq!(
             classify_write_probe_error(std::io::ErrorKind::PermissionDenied, None),
-            WriteProbeOutcome::Fatal(WRITE_PROBE_PERMISSION_DENIED)
+            WriteProbeOutcome::Fatal(WriteProbeFault::PermissionDenied)
         );
     }
 
@@ -656,11 +707,14 @@ mod tests {
         );
         assert_eq!(
             msi_exit_code_transition(1223),
-            MsiHelperJournalTransition::HelperError("elevation was declined".to_string())
+            MsiHelperJournalTransition::HelperError(InstallerFault::ElevationDeclined)
         );
         assert_eq!(
             msi_exit_code_transition(1603),
-            MsiHelperJournalTransition::HelperError("installer exit code 1603".to_string())
+            MsiHelperJournalTransition::HelperError(InstallerFault::ExitCode {
+                code: 1603,
+                log_path: None,
+            })
         );
     }
 
@@ -669,14 +723,14 @@ mod tests {
         let log = PathBuf::from("C:/data/application-upgrade/msi-run-1.log");
         assert_eq!(
             msi_exit_code_transition_with_log(1603, Some(&log)),
-            MsiHelperJournalTransition::HelperError(format!(
-                "installer exit code 1603; installer log: {}",
-                log.display()
-            ))
+            MsiHelperJournalTransition::HelperError(InstallerFault::ExitCode {
+                code: 1603,
+                log_path: Some(log.clone()),
+            })
         );
         assert_eq!(
             msi_exit_code_transition_with_log(1223, Some(&log)),
-            MsiHelperJournalTransition::HelperError("elevation was declined".to_string())
+            MsiHelperJournalTransition::HelperError(InstallerFault::ElevationDeclined)
         );
         assert_eq!(
             msi_exit_code_transition_with_log(0, Some(&log)),
@@ -688,7 +742,10 @@ mod tests {
         );
         assert_eq!(
             msi_exit_code_transition_with_log(1603, None),
-            MsiHelperJournalTransition::HelperError("installer exit code 1603".to_string())
+            MsiHelperJournalTransition::HelperError(InstallerFault::ExitCode {
+                code: 1603,
+                log_path: None,
+            })
         );
     }
 

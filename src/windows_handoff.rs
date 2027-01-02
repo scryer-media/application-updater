@@ -12,14 +12,20 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 
+#[cfg(windows)]
+use crate::fault::RepositoryFault;
+use crate::fault::{ArchiveFault, ValidationFault};
+#[cfg(windows)]
+use crate::helper::UPGRADE_HELPER_ARGUMENT;
 use crate::helper_plan::{
     ApplicationUpgradeHelperMode, ApplicationUpgradeHelperOwner, ApplicationUpgradeHelperPlan,
     ApplicationUpgradeHelperRelaunch, ApplicationUpgradeHelperReplacement,
 };
 use crate::installation::InstallationKind;
 use crate::journal::ApplicationUpgradeJournal;
-use crate::manifest::UpgradeArtifact;
-use crate::{Error, ProductDescriptor, Result, phases};
+use crate::manifest::{Tolerant, UpgradeArtifact};
+use crate::phases::UpgradePhase;
+use crate::{ProductDescriptor, Result};
 
 /// Everything the handoff builder needs about the running installation.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -48,7 +54,7 @@ pub struct WindowsUpgradeHandoffInput<'a> {
 pub struct WindowsUpgradeHandoff {
     pub journal: ApplicationUpgradeJournal,
     pub plan: ApplicationUpgradeHelperPlan,
-    pub progress_phase: &'static str,
+    pub progress_phase: UpgradePhase,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -80,16 +86,12 @@ pub fn build_windows_upgrade_handoff(
         .installation_kind
     {
         InstallationKind::Portable => {
-            let artifact = input.artifact.ok_or_else(|| {
-                Error::Validation(
-                    "portable Windows upgrade handoff requires an artifact".to_string(),
-                )
-            })?;
-            let extracted_dir = input.extracted_dir.ok_or_else(|| {
-                Error::Validation(
-                    "portable Windows upgrade handoff requires an extracted directory".to_string(),
-                )
-            })?;
+            let artifact = input
+                .artifact
+                .ok_or(ValidationFault::HandoffWithoutArtifact)?;
+            let extracted_dir = input
+                .extracted_dir
+                .ok_or(ValidationFault::HandoffWithoutExtractedDirectory)?;
             let replacements =
                 windows_portable_replacements(product, extracted_dir, artifact, input.install_dir)?;
             let backup_paths = replacements
@@ -108,28 +110,24 @@ pub fn build_windows_upgrade_handoff(
                 backup_paths,
                 Some(extracted_dir.to_path_buf()),
                 None,
-                phases::RESTARTING,
+                UpgradePhase::Restarting,
             )
         }
         InstallationKind::DirectMsi => {
-            let msi_path = input.msi_path.ok_or_else(|| {
-                Error::Validation(
-                    "MSI Windows upgrade handoff requires an installer path".to_string(),
-                )
-            })?;
+            let msi_path = input
+                .msi_path
+                .ok_or(ValidationFault::HandoffWithoutInstaller)?;
             (
                 ApplicationUpgradeHelperMode::Msi,
                 Vec::new(),
                 Vec::new(),
                 None,
                 Some(msi_path.to_path_buf()),
-                phases::AWAITING_ELEVATION,
+                UpgradePhase::AwaitingElevation,
             )
         }
         _ => {
-            return Err(Error::Validation(
-                "application upgrade installation is not eligible".to_string(),
-            ));
+            return Err(ValidationFault::InstallationNotEligible.into());
         }
     };
     let journal = ApplicationUpgradeJournal {
@@ -144,7 +142,7 @@ pub fn build_windows_upgrade_handoff(
             backup_suffix
         )),
         backup_paths,
-        phase: phases::RESTARTING.to_string(),
+        phase: Tolerant::Known(UpgradePhase::Restarting),
         helper_error: None,
         written_at: Some(input.written_at),
         macos_bundle_upgrade: false,
@@ -166,7 +164,7 @@ pub fn build_windows_upgrade_handoff(
         expected_version: input.expected_version.to_string(),
         expected_tag: input.expected_tag.to_string(),
     };
-    plan.validate(product).map_err(Error::Validation)?;
+    plan.validate(product)?;
     Ok(WindowsUpgradeHandoff {
         journal,
         plan,
@@ -193,11 +191,7 @@ pub fn windows_portable_replacements(
                         .file_name()
                         .is_some_and(|name| name == filename)
                 })
-                .ok_or_else(|| {
-                    Error::Validation(format!(
-                        "upgrade archive does not contain required Windows executable '{filename}'"
-                    ))
-                })?;
+                .ok_or(ArchiveFault::MissingWindowsExecutable { filename })?;
             Ok(ApplicationUpgradeHelperReplacement {
                 from_staged: extracted_dir.join(&member.path),
                 to_install: install_dir.join(filename),
@@ -209,32 +203,15 @@ pub fn windows_portable_replacements(
 /// Write the helper plan atomically beside the helper copy.
 #[cfg(windows)]
 pub fn write_helper_plan(path: &Path, plan: &ApplicationUpgradeHelperPlan) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        Error::Repository(
-            "application upgrade helper plan path has no parent directory".to_string(),
-        )
-    })?;
-    fs::create_dir_all(parent).map_err(|error| {
-        Error::Repository(format!(
-            "failed to create application upgrade helper directory: {error}"
-        ))
-    })?;
-    let bytes = serde_json::to_vec(plan).map_err(|error| {
-        Error::Repository(format!(
-            "failed to encode application upgrade helper plan: {error}"
-        ))
-    })?;
+    let parent = path
+        .parent()
+        .ok_or(RepositoryFault::HelperPlanHasNoParent)?;
+    fs::create_dir_all(parent).map_err(RepositoryFault::CreateHelperDirectory)?;
+    let bytes = serde_json::to_vec(plan).map_err(RepositoryFault::EncodeHelperPlan)?;
     let temporary = parent.join(".plan.tmp");
-    fs::write(&temporary, bytes).map_err(|error| {
-        Error::Repository(format!(
-            "failed to write application upgrade helper plan: {error}"
-        ))
-    })?;
-    fs::rename(&temporary, path).map_err(|error| {
-        Error::Repository(format!(
-            "failed to activate application upgrade helper plan: {error}"
-        ))
-    })
+    fs::write(&temporary, bytes).map_err(RepositoryFault::WriteHelperPlan)?;
+    fs::rename(&temporary, path).map_err(RepositoryFault::ActivateHelperPlan)?;
+    Ok(())
 }
 
 /// Copy the running executable aside as the temporary helper and start it.
@@ -248,17 +225,11 @@ pub fn copy_and_spawn_windows_upgrade_helper(helper_path: &Path, plan_path: &Pat
 
     const ERROR_ACCESS_DENIED: i32 = 5;
 
-    let source = std::env::current_exe().map_err(|error| {
-        Error::Repository(format!(
-            "failed to resolve upgrade helper source executable: {error}"
-        ))
-    })?;
-    fs::copy(&source, helper_path).map_err(|error| {
-        Error::Repository(format!("failed to copy temporary upgrade helper: {error}"))
-    })?;
+    let source = std::env::current_exe().map_err(RepositoryFault::ResolveHelperSource)?;
+    fs::copy(&source, helper_path).map_err(RepositoryFault::CopyHelper)?;
     let spawn = |flags: u32| {
         std::process::Command::new(helper_path)
-            .arg("--upgrade-helper")
+            .arg(UPGRADE_HELPER_ARGUMENT)
             .arg(plan_path)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -275,9 +246,7 @@ pub fn copy_and_spawn_windows_upgrade_helper(helper_path: &Path, plan_path: &Pat
         Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => spawn(CREATE_NO_WINDOW),
         result => result,
     };
-    spawned.map_err(|error| {
-        Error::Repository(format!("failed to spawn temporary upgrade helper: {error}"))
-    })?;
+    spawned.map_err(RepositoryFault::SpawnHelper)?;
     Ok(())
 }
 
@@ -386,7 +355,10 @@ mod tests {
                 .plan
                 .validate(&EXAMPLEAPP)
                 .expect("validate helper plan");
-            assert_eq!(handoff.journal.phase, phases::RESTARTING);
+            assert_eq!(
+                handoff.journal.phase,
+                Tolerant::Known(UpgradePhase::Restarting)
+            );
             assert_eq!(handoff.journal.written_at, Some(written_at));
             assert_eq!(handoff.plan.backup_suffix, ".pre-upgrade-98.0.0");
             assert_eq!(handoff.plan.wait_process_ids, vec![4242]);
@@ -419,7 +391,7 @@ mod tests {
             match installation_kind {
                 InstallationKind::Portable => {
                     assert_eq!(handoff.plan.mode, ApplicationUpgradeHelperMode::Portable);
-                    assert_eq!(handoff.progress_phase, phases::RESTARTING);
+                    assert_eq!(handoff.progress_phase, UpgradePhase::Restarting);
                     assert_eq!(handoff.plan.staged_dir, Some(extracted_dir.clone()));
                     assert_eq!(handoff.plan.msi_path, None);
                     assert_eq!(
@@ -445,7 +417,7 @@ mod tests {
                 }
                 InstallationKind::DirectMsi => {
                     assert_eq!(handoff.plan.mode, ApplicationUpgradeHelperMode::Msi);
-                    assert_eq!(handoff.progress_phase, phases::AWAITING_ELEVATION);
+                    assert_eq!(handoff.progress_phase, UpgradePhase::AwaitingElevation);
                     assert_eq!(handoff.plan.staged_dir, None);
                     assert_eq!(handoff.plan.msi_path, Some(msi_path.clone()));
                     assert!(handoff.plan.replace.is_empty());

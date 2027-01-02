@@ -17,6 +17,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::fault::{
+    ArchiveFault, PromotedInstall, RepositoryFault, RollbackOutcome, ValidationFault,
+};
 use crate::installation::{InstallationKind, macos_app_bundle_path};
 use crate::{Error, ProductDescriptor, Result};
 
@@ -84,38 +87,28 @@ pub fn macos_bundle_upgrade_paths(
     expected_version: &str,
 ) -> Result<MacosBundleUpgradePaths> {
     if installation_kind != InstallationKind::MacosAppBundle {
-        return Err(Error::Validation(
-            "bundle replacement is only available for macOS application-bundle installations"
-                .to_string(),
-        ));
+        return Err(ValidationFault::NotAppBundle.into());
     }
     let executable_path = executable_path
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_exe().ok())
-        .ok_or_else(|| {
-            Error::Repository("failed to resolve the running executable path".to_string())
-        })?;
+        .ok_or(RepositoryFault::ResolveExecutable)?;
     let bundle_path = macos_app_bundle_path(&executable_path)
-        .ok_or_else(|| {
-            Error::Validation(format!(
-                "running executable '{}' is not inside a macOS application bundle",
-                executable_path.display()
-            ))
+        .ok_or_else(|| ValidationFault::ExecutableOutsideBundle {
+            path: executable_path.clone(),
         })?
         .to_path_buf();
     if bundle_path.file_name().and_then(|name| name.to_str()) != Some(product.macos_bundle_name) {
-        return Err(Error::Validation(format!(
-            "running application bundle '{}' is not '{}'",
-            bundle_path.display(),
-            product.macos_bundle_name
-        )));
+        return Err(ValidationFault::UnexpectedBundle {
+            path: bundle_path,
+            expected: product.macos_bundle_name,
+        }
+        .into());
     }
     let parent = bundle_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| {
-            Error::Validation("running application bundle has no parent directory".to_string())
-        })?
+        .ok_or(ValidationFault::BundleHasNoParent)?
         .to_path_buf();
 
     let backup_path = parent.join(format!(
@@ -123,10 +116,7 @@ pub fn macos_bundle_upgrade_paths(
         product.macos_bundle_name
     ));
     if backup_path.exists() {
-        return Err(Error::Validation(format!(
-            "refusing to overwrite existing application backup '{}'",
-            backup_path.display()
-        )));
+        return Err(ValidationFault::BackupExists { path: backup_path }.into());
     }
     let staging_dir = parent.join(format!(
         "{}{expected_version}",
@@ -159,25 +149,19 @@ pub fn verify_bundle_signature(bundle_path: &Path) -> Result<()> {
             .arg("--strict")
             .arg(bundle_path)
             .output()
-            .map_err(|error| {
-                Error::Repository(format!(
-                    "failed to run codesign on the staged bundle: {error}"
-                ))
-            })?;
+            .map_err(RepositoryFault::RunCodesign)?;
         if !output.status.success() {
-            return Err(Error::Validation(format!(
-                "staged application bundle failed signature verification: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            return Err(ValidationFault::BundleSignature {
+                report: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            }
+            .into());
         }
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = bundle_path;
-        Err(Error::Validation(
-            "application bundle verification is only available on macOS".to_string(),
-        ))
+        Err(ValidationFault::BundleVerificationUnavailable.into())
     }
 }
 
@@ -197,36 +181,33 @@ where
     R: Fn(&Path, &Path) -> std::io::Result<()>,
 {
     if !paths.staged_bundle_path.is_dir() {
-        return Err(Error::Validation(format!(
-            "the upgrade archive did not contain '{}'",
-            paths
+        return Err(Error::from(ArchiveFault::MissingBundle {
+            name: paths
                 .staged_bundle_path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
-        ))
+                .into_owned(),
+        })
         .into());
     }
     verify_signature(&paths.staged_bundle_path)?;
 
     rename(&paths.bundle_path, &paths.backup_path).map_err(|error| {
-        BundlePromotionFailure::Restored(Error::Repository(format!(
-            "failed to retain current application bundle backup: {error}"
-        )))
+        BundlePromotionFailure::Restored(Error::from(RepositoryFault::RetainBundle(error)))
     })?;
     if let Err(error) = rename(&paths.staged_bundle_path, &paths.bundle_path) {
         return match rename(&paths.backup_path, &paths.bundle_path) {
-            Ok(()) => Err(BundlePromotionFailure::Restored(Error::Repository(
-                format!(
-                    "failed to replace the application bundle: {error}; the previous bundle was restored"
-                ),
+            Ok(()) => Err(BundlePromotionFailure::Restored(Error::from(
+                RepositoryFault::ReplaceBundle(error),
             ))),
-            Err(rollback_error) => Err(BundlePromotionFailure::RecoveryRequired(
-                Error::Repository(format!(
-                    "failed to replace the application bundle: {error}; failed to restore the previous bundle from '{}': {rollback_error}",
-                    paths.backup_path.display()
-                )),
-            )),
+            Err(rollback_error) => Err(BundlePromotionFailure::RecoveryRequired(Error::from(
+                RepositoryFault::ReplaceBundleNotRestored {
+                    error,
+                    backup_path: paths.backup_path.clone(),
+                    rollback_error,
+                },
+            ))),
         };
     }
     Ok(())
@@ -249,23 +230,22 @@ where
     let discarded = paths.staging_dir.join("rolled-back");
     let _ = rename(&paths.bundle_path, &discarded);
     let outcome = match rename(&paths.backup_path, &paths.bundle_path) {
-        Ok(()) => {
-            let mut outcome = "the previous application bundle was restored".to_string();
-            if let Err(cleanup_error) = crate::journal::remove_file_if_exists(journal_path) {
-                outcome.push_str(&format!(
-                    "; the application upgrade journal could not be removed: {cleanup_error}"
-                ));
-            }
-            outcome
-        }
-        Err(rollback_error) => format!(
-            "the previous application bundle could not be restored from '{}': {rollback_error}; the recovery journal was retained",
-            paths.backup_path.display()
-        ),
+        Ok(()) => match crate::journal::remove_file_if_exists(journal_path) {
+            Ok(()) => RollbackOutcome::Restored,
+            Err(cleanup_error) => RollbackOutcome::RestoredJournalLeft {
+                error: Box::new(cleanup_error),
+            },
+        },
+        Err(rollback_error) => RollbackOutcome::NotRestored {
+            backup_path: paths.backup_path.clone(),
+            error: rollback_error,
+        },
     };
-    Error::Repository(format!(
-        "application upgrade failed after the application bundle was replaced: {error}; {outcome}"
-    ))
+    Error::from(RepositoryFault::FailedAfterPromotion {
+        replaced: PromotedInstall::AppBundle,
+        error: Box::new(error),
+        outcome,
+    })
 }
 
 /// Remove a directory this upgrade created, refusing anything else.
@@ -285,19 +265,20 @@ pub fn remove_upgrade_owned_directory(product: &ProductDescriptor, path: &Path) 
     if !(name.starts_with(product.staged_replacement_prefix)
         || name.starts_with(&pre_upgrade_prefix))
     {
-        return Err(Error::Validation(format!(
-            "refusing to remove '{}': not an application upgrade directory",
-            path.display()
-        )));
+        return Err(ValidationFault::NotUpgradeDirectory {
+            path: path.to_path_buf(),
+        }
+        .into());
     }
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            return Err(Error::Repository(format!(
-                "failed to inspect application upgrade directory '{}': {error}",
-                path.display()
-            )));
+            return Err(RepositoryFault::InspectUpgradeDirectory {
+                path: path.to_path_buf(),
+                error,
+            }
+            .into());
         }
     };
     if !metadata.is_dir() {
@@ -306,10 +287,10 @@ pub fn remove_upgrade_owned_directory(product: &ProductDescriptor, path: &Path) 
         return crate::journal::remove_file_if_exists(path);
     }
     fs::remove_dir_all(path).map_err(|error| {
-        Error::Repository(format!(
-            "failed to remove application upgrade directory '{}': {error}",
-            path.display()
-        ))
+        Error::from(RepositoryFault::RemoveUpgradeDirectory {
+            path: path.to_path_buf(),
+            error,
+        })
     })
 }
 
@@ -393,7 +374,10 @@ mod tests {
             "1.2.3",
         )
         .expect_err("portable installations take the portable path");
-        assert!(error.to_string().contains("only available for macOS"));
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::NotAppBundle)
+        ));
 
         let error = macos_bundle_upgrade_paths(
             &EXAMPLEAPP,
@@ -403,11 +387,10 @@ mod tests {
             "1.2.3",
         )
         .expect_err("a loose executable is not a bundle");
-        assert!(
-            error
-                .to_string()
-                .contains("not inside a macOS application bundle")
-        );
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::ExecutableOutsideBundle { .. })
+        ));
 
         let other = temp
             .path()
@@ -421,7 +404,13 @@ mod tests {
             "1.2.3",
         )
         .expect_err("a foreign bundle is refused");
-        assert!(error.to_string().contains("is not 'ExampleApp.app'"));
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::UnexpectedBundle {
+                expected: "ExampleApp.app",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -441,7 +430,10 @@ mod tests {
             "1.2.3",
         )
         .expect_err("an existing backup stops the upgrade");
-        assert!(error.to_string().contains("refusing to overwrite"));
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::BackupExists { .. })
+        ));
     }
 
     #[test]
@@ -473,12 +465,16 @@ mod tests {
 
         let failure = apply_macos_bundle_upgrade(
             &paths,
-            |_| Err(Error::Validation("injected codesign failure".to_string())),
+            |_| {
+                Err(Error::host(std::io::Error::other(
+                    "injected codesign failure",
+                )))
+            },
             |from, to| fs::rename(from, to),
         )
         .expect_err("verification failure stops the promotion");
         let (error, restored) = failure.into_parts();
-        assert!(error.to_string().contains("injected codesign failure"));
+        assert!(matches!(error, Error::Host(_)));
         assert!(restored);
         assert_eq!(
             fs::read(paths.bundle_path.join("Contents/MacOS/exampleapp")).expect("read server"),
@@ -493,13 +489,10 @@ mod tests {
         let paths = paths_for(temp.path());
         let failure = apply_macos_bundle_upgrade(&paths, accept, |from, to| fs::rename(from, to))
             .expect_err("an empty staging directory stops the promotion");
-        assert!(
-            failure
-                .into_parts()
-                .0
-                .to_string()
-                .contains("did not contain 'ExampleApp.app'")
-        );
+        assert!(matches!(
+            failure.into_parts().0,
+            Error::Validation(ValidationFault::Archive(ArchiveFault::MissingBundle { .. }))
+        ));
     }
 
     #[test]
@@ -520,11 +513,10 @@ mod tests {
         })
         .expect_err("the swap fails");
         let (error, restored) = failure.into_parts();
-        assert!(
-            error
-                .to_string()
-                .contains("the previous bundle was restored")
-        );
+        assert!(matches!(
+            error,
+            Error::Repository(RepositoryFault::ReplaceBundle(_))
+        ));
         assert!(restored);
         assert_eq!(
             fs::read(paths.bundle_path.join("Contents/MacOS/exampleapp")).expect("read server"),
@@ -552,11 +544,10 @@ mod tests {
         .expect_err("the swap fails");
         let (error, restored) = failure.into_parts();
         assert!(!restored);
-        assert!(
-            error
-                .to_string()
-                .contains("failed to restore the previous bundle")
-        );
+        assert!(matches!(
+            error,
+            Error::Repository(RepositoryFault::ReplaceBundleNotRestored { .. })
+        ));
         assert!(paths.backup_path.is_dir());
     }
 
@@ -575,13 +566,16 @@ mod tests {
             &paths,
             &journal_path,
             |from, to| fs::rename(from, to),
-            Error::Repository("later step failed".to_string()),
+            Error::host(std::io::Error::other("later step failed")),
         );
-        assert!(
-            error
-                .to_string()
-                .contains("the previous application bundle was restored")
-        );
+        assert!(matches!(
+            error,
+            Error::Repository(RepositoryFault::FailedAfterPromotion {
+                replaced: PromotedInstall::AppBundle,
+                outcome: RollbackOutcome::Restored,
+                ..
+            })
+        ));
         assert_eq!(
             fs::read(paths.bundle_path.join("Contents/MacOS/exampleapp")).expect("read server"),
             b"old server"
@@ -616,11 +610,10 @@ mod tests {
             fs::create_dir_all(&path).expect("create directory");
             let error = remove_upgrade_owned_directory(&EXAMPLEAPP, &path)
                 .expect_err("a directory the upgrade does not own is refused");
-            assert!(
-                error
-                    .to_string()
-                    .contains("not an application upgrade directory")
-            );
+            assert!(matches!(
+                error,
+                Error::Validation(ValidationFault::NotUpgradeDirectory { .. })
+            ));
             assert!(path.is_dir(), "{name} must survive");
         }
 

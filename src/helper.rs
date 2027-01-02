@@ -7,7 +7,8 @@
 
 use std::path::Path;
 
-use crate::ProductDescriptor;
+use crate::fault::HelperFault;
+use crate::helper_plan::ApplicationUpgradeHelperPlan;
 #[cfg(windows)]
 use crate::helper_plan::{
     APPLICATION_UPGRADE_HELPER_WAIT_BUDGET, APPLICATION_UPGRADE_OWNER_EXIT_WAIT,
@@ -15,34 +16,39 @@ use crate::helper_plan::{
     classify_write_probe_error, helper_wait_remaining, helper_write_probe_required,
     msi_install_succeeded, open_process_failure_means_exited, should_restore_tray_startup,
 };
-use crate::helper_plan::{
-    ApplicationUpgradeHelperPlan, MsiHelperJournalTransition, msi_exit_code_transition,
-};
 #[cfg(windows)]
-use crate::helper_plan::{msi_exit_code_transition_with_log, msiexec_install_parameters};
+use crate::helper_plan::{
+    MsiHelperJournalTransition, msi_exit_code_transition_with_log, msi_launch_error_transition,
+    msiexec_install_parameters,
+};
+use crate::{ProductDescriptor, Result};
+
+/// The argument that starts an application as the upgrade helper.
+pub(crate) const UPGRADE_HELPER_ARGUMENT: &str = "--upgrade-helper";
 
 /// The host's per-user "start at login" registration, which a Windows installer
 /// can drop during the removal half of a major upgrade.
 ///
 /// The helper observes it before the installer runs and restores it afterwards;
-/// a host with no such registration supplies [`NoTrayStartup`].
+/// a host with no such registration supplies [`NoTrayStartup`]. A host's own
+/// failure is carried by [`Error::host`](crate::Error::host).
 pub trait TrayStartup {
     /// Whether the per-user startup entry is currently registered.
-    fn startup_enabled(&self) -> Result<bool, String>;
+    fn startup_enabled(&self) -> Result<bool>;
 
     /// Re-register the per-user startup entry for `tray_path`.
-    fn register_startup(&self, tray_path: &Path) -> Result<(), String>;
+    fn register_startup(&self, tray_path: &Path) -> Result<()>;
 }
 
 /// A [`TrayStartup`] for hosts that register nothing at login.
 pub struct NoTrayStartup;
 
 impl TrayStartup for NoTrayStartup {
-    fn startup_enabled(&self) -> Result<bool, String> {
+    fn startup_enabled(&self) -> Result<bool> {
         Ok(false)
     }
 
-    fn register_startup(&self, _tray_path: &Path) -> Result<(), String> {
+    fn register_startup(&self, _tray_path: &Path) -> Result<()> {
         Ok(())
     }
 }
@@ -55,17 +61,15 @@ impl TrayStartup for NoTrayStartup {
 pub fn maybe_run_upgrade_helper(
     product: &ProductDescriptor,
     startup: &dyn TrayStartup,
-) -> Result<bool, String> {
+) -> std::result::Result<bool, HelperFault> {
     let mut args = std::env::args_os();
     let _program = args.next();
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--upgrade-helper")) {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(UPGRADE_HELPER_ARGUMENT)) {
         return Ok(false);
     }
-    let plan_path = args
-        .next()
-        .ok_or_else(|| "--upgrade-helper requires a plan path".to_string())?;
+    let plan_path = args.next().ok_or(HelperFault::NoPlanPath)?;
     if args.next().is_some() {
-        return Err("--upgrade-helper accepts exactly one plan path".to_string());
+        return Err(HelperFault::ExtraArguments);
     }
     let plan = read_plan(product, Path::new(&plan_path))?;
     #[cfg(windows)]
@@ -76,31 +80,19 @@ pub fn maybe_run_upgrade_helper(
     #[cfg(not(windows))]
     {
         let _ = (plan, startup);
-        Err("--upgrade-helper is only available on Windows".to_string())
+        Err(HelperFault::UnsupportedPlatform)
     }
 }
 
 fn read_plan(
     product: &ProductDescriptor,
     path: &Path,
-) -> Result<ApplicationUpgradeHelperPlan, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("failed to read application upgrade helper plan: {error}"))?;
-    let plan: ApplicationUpgradeHelperPlan = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("invalid application upgrade helper plan: {error}"))?;
+) -> std::result::Result<ApplicationUpgradeHelperPlan, HelperFault> {
+    let bytes = std::fs::read(path).map_err(HelperFault::ReadPlan)?;
+    let plan: ApplicationUpgradeHelperPlan =
+        serde_json::from_slice(&bytes).map_err(HelperFault::DecodePlan)?;
     plan.validate(product)?;
     Ok(plan)
-}
-
-#[cfg_attr(not(windows), allow(dead_code))]
-fn msi_launch_error_transition(win32_error: u32) -> MsiHelperJournalTransition {
-    if win32_error == 1223 {
-        msi_exit_code_transition(win32_error)
-    } else {
-        MsiHelperJournalTransition::HelperError(format!(
-            "failed to launch elevated installer (win32 error {win32_error})"
-        ))
-    }
 }
 
 #[cfg(windows)]
@@ -108,7 +100,7 @@ fn run_windows_helper(
     product: &ProductDescriptor,
     startup: &dyn TrayStartup,
     plan: &ApplicationUpgradeHelperPlan,
-) -> Result<(), String> {
+) -> std::result::Result<(), HelperFault> {
     let outcome = (|| {
         let started = std::time::Instant::now();
         // Neither the owner's own shutdown nor the recorded process ids are the
@@ -135,25 +127,25 @@ fn run_windows_helper(
     })();
 
     if let Err(error) = &outcome {
-        write_helper_error(plan, error.clone());
+        write_helper_error(plan, error);
     }
     if let Err(error) = relaunch_owner(plan) {
-        let message = format!("failed to relaunch application after upgrade helper: {error}");
-        write_helper_error(plan, message.clone());
-        return Err(message);
+        let fault = HelperFault::Relaunch(error);
+        write_helper_error(plan, &fault);
+        return Err(fault);
     }
     outcome
 }
 
 #[cfg(windows)]
-fn stop_owner(plan: &ApplicationUpgradeHelperPlan) -> Result<(), String> {
+fn stop_owner(plan: &ApplicationUpgradeHelperPlan) -> std::result::Result<(), HelperFault> {
     if plan.owner != ApplicationUpgradeHelperOwner::Tray {
         return Ok(());
     }
     let program = plan
         .tray_shutdown_program
         .as_ref()
-        .ok_or_else(|| "tray-owned helper plan has no shutdown program".to_string())?;
+        .ok_or(HelperFault::NoTrayShutdownProgram)?;
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -161,11 +153,11 @@ fn stop_owner(plan: &ApplicationUpgradeHelperPlan) -> Result<(), String> {
         .arg("--shutdown")
         .creation_flags(CREATE_NO_WINDOW)
         .status()
-        .map_err(|error| format!("failed to invoke tray shutdown: {error}"))?;
+        .map_err(HelperFault::InvokeTrayShutdown)?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("tray shutdown exited with {status}"))
+        Err(HelperFault::TrayShutdownFailed(status))
     }
 }
 
@@ -175,7 +167,7 @@ fn stop_owner(plan: &ApplicationUpgradeHelperPlan) -> Result<(), String> {
 fn stop_product_processes(
     product: &ProductDescriptor,
     plan: &ApplicationUpgradeHelperPlan,
-) -> Result<(), String> {
+) -> std::result::Result<(), HelperFault> {
     use crate::windows_process::{StopPolicy, stop_product_processes};
 
     let report = stop_product_processes(
@@ -193,12 +185,11 @@ fn stop_product_processes(
     if report.all_stopped() {
         Ok(())
     } else {
-        Err(format!(
-            "{} processes {:?} in {} are still running after being asked to exit and terminated",
-            product.display_name,
-            report.remaining,
-            plan.install_dir.display()
-        ))
+        Err(HelperFault::ProcessesStillRunning {
+            product: product.display_name,
+            process_ids: report.remaining,
+            install_dir: plan.install_dir.clone(),
+        })
     }
 }
 
@@ -217,32 +208,34 @@ fn installed_executables(plan: &ApplicationUpgradeHelperPlan) -> Vec<std::path::
 /// on its own, and a tray-owned plan has just asked the tray to stop its
 /// server. Anything still running afterwards is stopped by name.
 #[cfg(windows)]
-fn wait_for_process_exit(process_ids: &[u32], started: std::time::Instant) -> Result<(), String> {
+fn wait_for_process_exit(
+    process_ids: &[u32],
+    started: std::time::Instant,
+) -> std::result::Result<(), HelperFault> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
 
-    for process_id in process_ids {
+    for &process_id in process_ids {
         let Some(remaining) =
             helper_wait_remaining(started.elapsed(), APPLICATION_UPGRADE_OWNER_EXIT_WAIT)
         else {
-            return Err(format!(
-                "timed out waiting for process {process_id} to exit before upgrading"
-            ));
+            return Err(HelperFault::ProcessExitTimedOut { process_id });
         };
         // SAFETY: OpenProcess takes plain integers and returns either a handle
         // this function owns or null.
-        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, *process_id) };
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, process_id) };
         if handle.is_null() {
             // SAFETY: GetLastError reads the thread-local error set by OpenProcess.
-            let error = unsafe { GetLastError() };
-            if open_process_failure_means_exited(error) {
+            let win32_error = unsafe { GetLastError() };
+            if open_process_failure_means_exited(win32_error) {
                 continue;
             }
-            return Err(format!(
-                "failed to wait for process {process_id} (win32 error {error})"
-            ));
+            return Err(HelperFault::OpenProcess {
+                process_id,
+                win32_error,
+            });
         }
         let milliseconds = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
         // SAFETY: The handle was returned by OpenProcess and is closed below.
@@ -250,16 +243,16 @@ fn wait_for_process_exit(process_ids: &[u32], started: std::time::Instant) -> Re
         // SAFETY: This function owns the handle returned by OpenProcess.
         unsafe { CloseHandle(handle) };
         if status == WAIT_TIMEOUT {
-            return Err(format!(
-                "timed out waiting for process {process_id} to exit before upgrading"
-            ));
+            return Err(HelperFault::ProcessExitTimedOut { process_id });
         }
         if status != WAIT_OBJECT_0 {
             // SAFETY: GetLastError reads the thread-local error set by the wait.
-            let error = unsafe { GetLastError() };
-            return Err(format!(
-                "failed to wait for process {process_id} (wait status {status}, win32 error {error})"
-            ));
+            let win32_error = unsafe { GetLastError() };
+            return Err(HelperFault::WaitForProcess {
+                process_id,
+                status,
+                win32_error,
+            });
         }
     }
     Ok(())
@@ -274,7 +267,7 @@ fn wait_for_process_exit(process_ids: &[u32], started: std::time::Instant) -> Re
 fn wait_for_file_release(
     paths: &[std::path::PathBuf],
     started: std::time::Instant,
-) -> Result<(), String> {
+) -> std::result::Result<(), HelperFault> {
     loop {
         let mut blocked = None;
         for path in paths {
@@ -284,8 +277,11 @@ fn wait_for_file_release(
                 .open(path)
             {
                 match classify_write_probe_error(error.kind(), error.raw_os_error()) {
-                    WriteProbeOutcome::Fatal(message) => {
-                        return Err(format!("{message}: {}", path.display()));
+                    WriteProbeOutcome::Fatal(cause) => {
+                        return Err(HelperFault::WriteProbe {
+                            cause,
+                            path: path.clone(),
+                        });
                     }
                     WriteProbeOutcome::Retry => {
                         blocked = Some(path.clone());
@@ -300,17 +296,16 @@ fn wait_for_file_release(
         if helper_wait_remaining(started.elapsed(), APPLICATION_UPGRADE_HELPER_WAIT_BUDGET)
             .is_none()
         {
-            return Err(format!(
-                "timed out waiting for installed executables to be released: {}",
-                blocked.display()
-            ));
+            return Err(HelperFault::FileReleaseTimedOut { path: blocked });
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 
 #[cfg(windows)]
-fn apply_portable_replacements(plan: &ApplicationUpgradeHelperPlan) -> Result<(), String> {
+fn apply_portable_replacements(
+    plan: &ApplicationUpgradeHelperPlan,
+) -> std::result::Result<(), HelperFault> {
     use crate::helper_plan::{install_staged_member, portable_replacement_operations};
 
     let mut completed = Vec::new();
@@ -320,9 +315,7 @@ fn apply_portable_replacements(plan: &ApplicationUpgradeHelperPlan) -> Result<()
             std::fs::rename(&operations.retain_backup_from, &operations.retain_backup_to)
         {
             rollback_replacements(&completed, None)?;
-            return Err(format!(
-                "failed to retain installed executable backup: {error}"
-            ));
+            return Err(HelperFault::RetainBackup(error));
         }
         match install_staged_member(
             &operations,
@@ -332,7 +325,7 @@ fn apply_portable_replacements(plan: &ApplicationUpgradeHelperPlan) -> Result<()
             Ok(installed) => completed.push(installed),
             Err(error) => {
                 rollback_replacements(&completed, Some(&operations))?;
-                return Err(format!("failed to install staged executable: {error}"));
+                return Err(HelperFault::InstallStaged(error));
             }
         }
     }
@@ -351,16 +344,17 @@ fn copy_staged_member(from: &Path, to: &Path) -> std::io::Result<()> {
 fn rollback_replacements(
     completed: &[crate::helper_plan::PortableReplacementOperations],
     backup_only: Option<&crate::helper_plan::PortableReplacementOperations>,
-) -> Result<(), String> {
+) -> std::result::Result<(), HelperFault> {
+    use crate::fault::FailedRename;
     use crate::helper_plan::{portable_replacement_rollback_operations, staged_copies_left_behind};
 
-    let mut errors = Vec::new();
+    let mut failed = Vec::new();
     for (from, to) in portable_replacement_rollback_operations(completed, backup_only) {
         if let Err(error) = std::fs::rename(&from, &to) {
-            errors.push(format!("{} -> {}: {error}", from.display(), to.display()));
+            failed.push(FailedRename { from, to, error });
         }
     }
-    if errors.is_empty() {
+    if failed.is_empty() {
         // Every installed path holds its previous executable again, so the
         // copies made beside them are no longer needed. Only after a clean
         // rollback: a failed one leaves everything in place for recovery.
@@ -369,7 +363,7 @@ fn rollback_replacements(
         }
         Ok(())
     } else {
-        Err(format!("rollback failed: {}", errors.join("; ")))
+        Err(HelperFault::Rollback(failed))
     }
 }
 
@@ -378,7 +372,7 @@ fn run_msi_installer(
     product: &ProductDescriptor,
     startup: &dyn TrayStartup,
     plan: &ApplicationUpgradeHelperPlan,
-) -> Result<(), String> {
+) -> std::result::Result<(), HelperFault> {
     use core::mem::size_of;
     use std::ptr;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
@@ -390,10 +384,7 @@ fn run_msi_installer(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let msi_path = plan
-        .msi_path
-        .as_ref()
-        .ok_or_else(|| "MSI helper plan has no installer path".to_string())?;
+    let msi_path = plan.msi_path.as_ref().ok_or(HelperFault::NoInstallerPath)?;
     // Shipped MSIs unregister the per-user tray Run value on every removal,
     // including the removal half of a major upgrade, so the preference has to be
     // observed before the installer runs and restored after it.
@@ -438,7 +429,7 @@ fn run_msi_installer(
     // SAFETY: This helper owns the process handle returned by ShellExecuteExW.
     unsafe { CloseHandle(execute.hProcess) };
     if exit_status == 0 {
-        return Err("failed to read MSI installer exit code".to_string());
+        return Err(HelperFault::ReadInstallerExitCode);
     }
     restore_tray_startup_after_install(product, startup, plan, startup_was_registered, exit_code);
     write_msi_transition(
@@ -481,35 +472,37 @@ fn restore_tray_startup_after_install(
 fn write_msi_transition(
     plan: &ApplicationUpgradeHelperPlan,
     transition: MsiHelperJournalTransition,
-) -> Result<(), String> {
+) -> std::result::Result<(), HelperFault> {
     use crate::journal::application_upgrade_helper_update_journal;
-    use crate::phases;
+    use crate::phases::UpgradePhase;
 
-    let (phase, error) = match transition {
-        MsiHelperJournalTransition::Restarting => (phases::RESTARTING, None),
-        MsiHelperJournalTransition::RebootRequired => (phases::REBOOT_REQUIRED, None),
-        MsiHelperJournalTransition::HelperError(error) => (phases::RESTARTING, Some(error)),
+    let (phase, fault) = match transition {
+        MsiHelperJournalTransition::Restarting => (UpgradePhase::Restarting, None),
+        MsiHelperJournalTransition::RebootRequired => (UpgradePhase::RebootRequired, None),
+        MsiHelperJournalTransition::HelperError(fault) => {
+            (UpgradePhase::Restarting, Some(HelperFault::from(fault)))
+        }
     };
-    application_upgrade_helper_update_journal(&plan.journal_path, phase, error)
-        .map_err(|error| format!("failed to update application upgrade journal: {error}"))
+    application_upgrade_helper_update_journal(&plan.journal_path, phase, fault.as_ref())
+        .map_err(|error| HelperFault::UpdateJournal(Box::new(error)))
 }
 
 #[cfg(windows)]
-fn write_helper_error(plan: &ApplicationUpgradeHelperPlan, error: String) {
+fn write_helper_error(plan: &ApplicationUpgradeHelperPlan, fault: &HelperFault) {
     use crate::journal::application_upgrade_helper_update_journal;
-    use crate::phases;
+    use crate::phases::UpgradePhase;
 
     if let Err(write_error) = application_upgrade_helper_update_journal(
         &plan.journal_path,
-        phases::RESTARTING,
-        Some(error),
+        UpgradePhase::Restarting,
+        Some(fault),
     ) {
         eprintln!("failed to record application upgrade helper error: {write_error}");
     }
 }
 
 #[cfg(windows)]
-fn relaunch_owner(plan: &ApplicationUpgradeHelperPlan) -> Result<(), String> {
+fn relaunch_owner(plan: &ApplicationUpgradeHelperPlan) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -519,29 +512,9 @@ fn relaunch_owner(plan: &ApplicationUpgradeHelperPlan) -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())
-        .map_err(|error| format!("failed to relaunch application owner: {error}"))
 }
 
 #[cfg(windows)]
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn elevated_installer_launch_errors_are_not_reported_as_installer_exit_codes() {
-        assert_eq!(
-            msi_launch_error_transition(1223),
-            MsiHelperJournalTransition::HelperError("elevation was declined".to_string())
-        );
-        assert_eq!(
-            msi_launch_error_transition(2),
-            MsiHelperJournalTransition::HelperError(
-                "failed to launch elevated installer (win32 error 2)".to_string()
-            )
-        );
-    }
 }

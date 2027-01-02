@@ -18,12 +18,14 @@
 //! read a plan or journal written by another.
 
 pub mod evidence;
+pub mod fault;
 pub mod helper;
 pub mod helper_plan;
 pub mod installation;
 pub mod journal;
 pub mod macos_bundle;
 pub mod manifest;
+pub mod phases;
 pub mod pipeline;
 pub mod product;
 pub mod windows_handoff;
@@ -31,35 +33,22 @@ pub mod windows_process;
 
 pub use product::{ProductDescriptor, UpgradeDirectories, msi_log_path_beside_journal};
 
-/// Stable progress phase names consumed by the application-upgrade UI and
-/// written into the durable journal. Frozen: a journal written by one release
-/// is read by another.
-pub mod phases {
-    pub const CHECKING: &str = "checking";
-    pub const DOWNLOADING: &str = "downloading";
-    pub const VERIFYING: &str = "verifying";
-    pub const STAGING: &str = "staging";
-    pub const APPLYING: &str = "applying";
-    pub const AWAITING_ELEVATION: &str = "awaiting_elevation";
-    pub const RESTARTING: &str = "restarting";
-    pub const REBOOT_REQUIRED: &str = "reboot_required";
-}
-
 /// Failure of an upgrade operation.
 ///
 /// The variants and their `Display` shape deliberately mirror the application
 /// error types these operations were extracted from, so a host that maps them
-/// one-to-one reports exactly the messages it reported before.
+/// one-to-one reports exactly the messages it reported before. The cause is in
+/// the variant: see [`fault`].
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("validation: {0}")]
-    Validation(String),
+    Validation(#[from] fault::ValidationFault),
 
     #[error("repository: {0}")]
-    Repository(String),
+    Repository(#[from] fault::RepositoryFault),
 
     #[error("not found: {0}")]
-    NotFound(String),
+    NotFound(#[from] fault::NotFoundFault),
 
     /// An error raised by a host-supplied seam (progress reporting, the space
     /// check, the restart handle), carried back to the host unchanged so its

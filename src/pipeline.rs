@@ -17,7 +17,12 @@ use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
-use crate::installation::InstallationKind;
+use crate::evidence::current_os;
+use crate::fault::{
+    ArchiveFault, PromotedInstall, RepositoryFault, RollbackOutcome, UpgradeManifestFile,
+    ValidationFault,
+};
+use crate::installation::{InstallationKind, InstallationOs};
 use crate::manifest::{
     UpgradeArchitecture, UpgradeArchive, UpgradeArtifact, UpgradeArtifactMember, UpgradeChannel,
     UpgradeManifest, UpgradePlatform,
@@ -114,7 +119,7 @@ pub fn application_upgrade_http_client(product: &ProductDescriptor) -> Result<re
         // request on slow links; retain a bounded long-running HTTP budget.
         .timeout(product.http_operation_timeout)
         .build()
-        .map_err(|error| Error::Repository(format!("failed to build upgrade HTTP client: {error}")))
+        .map_err(|error| Error::from(RepositoryFault::BuildHttpClient(error)))
 }
 
 /// Verify a signed upgrade manifest against the product's release identity for
@@ -131,11 +136,7 @@ pub async fn verify_upgrade_manifest_signature(
         product.release_required_signer(release_tag),
     )
     .await
-    .map_err(|error| {
-        Error::Validation(format!(
-            "upgrade manifest signature verification failed: {error}"
-        ))
-    })
+    .map_err(|error| Error::from(ValidationFault::ManifestSignature(error)))
 }
 
 /// The canonical release-asset URL for `filename` in release `tag`.
@@ -161,10 +162,10 @@ fn release_asset_url_in(
             "https://github.com/{}/releases/download/",
             product.release_repository
         ))
-        .map_err(|error| Error::Repository(format!("invalid release URL base: {error}")))?,
+        .map_err(RepositoryFault::InvalidReleaseUrlBase)?,
     };
     url.path_segments_mut()
-        .map_err(|_| Error::Repository("release URL base cannot accept path segments".to_string()))?
+        .map_err(|()| RepositoryFault::ReleaseUrlBaseWithoutPath)?
         // The base ends in a slash, which parses as a trailing empty segment;
         // without dropping it every asset URL would carry a doubled slash.
         .pop_if_empty()
@@ -179,36 +180,31 @@ pub async fn fetch_capped_bytes(
     client: &reqwest::Client,
     url: &str,
     cap: u64,
-    label: &str,
+    file: UpgradeManifestFile,
 ) -> Result<Vec<u8>> {
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(|error| Error::Repository(format!("failed to fetch {label}: {error}")))?
+        .map_err(|error| RepositoryFault::Fetch { file, error })?
         .error_for_status()
-        .map_err(|error| Error::Repository(format!("failed to fetch {label}: {error}")))?;
+        .map_err(|error| RepositoryFault::Fetch { file, error })?;
     if response
         .content_length()
         .is_some_and(|content_length| content_length > cap)
     {
-        return Err(Error::Validation(format!(
-            "{label} exceeds the maximum size of {cap} bytes"
-        )));
+        return Err(ValidationFault::FetchTooLarge { file, cap }.into());
     }
 
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|error| Error::Repository(format!("failed to read {label}: {error}")))?;
+        let chunk = chunk.map_err(|error| RepositoryFault::ReadFetched { file, error })?;
         let next_len = u64::try_from(bytes.len())
             .unwrap_or(u64::MAX)
             .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if next_len > cap {
-            return Err(Error::Validation(format!(
-                "{label} exceeds the maximum size of {cap} bytes"
-            )));
+            return Err(ValidationFault::FetchTooLarge { file, cap }.into());
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -225,40 +221,35 @@ pub async fn fetch_optional_capped_bytes(
     client: &reqwest::Client,
     url: &str,
     cap: u64,
-    label: &str,
+    file: UpgradeManifestFile,
 ) -> Result<Option<Vec<u8>>> {
     let response = client
         .get(url)
         .send()
         .await
-        .map_err(|error| Error::Repository(format!("failed to fetch {label}: {error}")))?;
+        .map_err(|error| RepositoryFault::Fetch { file, error })?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     let response = response
         .error_for_status()
-        .map_err(|error| Error::Repository(format!("failed to fetch {label}: {error}")))?;
+        .map_err(|error| RepositoryFault::Fetch { file, error })?;
     if response
         .content_length()
         .is_some_and(|content_length| content_length > cap)
     {
-        return Err(Error::Validation(format!(
-            "{label} exceeds the maximum size of {cap} bytes"
-        )));
+        return Err(ValidationFault::FetchTooLarge { file, cap }.into());
     }
 
     let mut bytes = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk =
-            chunk.map_err(|error| Error::Repository(format!("failed to read {label}: {error}")))?;
+        let chunk = chunk.map_err(|error| RepositoryFault::ReadFetched { file, error })?;
         let next_len = u64::try_from(bytes.len())
             .unwrap_or(u64::MAX)
             .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if next_len > cap {
-            return Err(Error::Validation(format!(
-                "{label} exceeds the maximum size of {cap} bytes"
-            )));
+            return Err(ValidationFault::FetchTooLarge { file, cap }.into());
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -371,7 +362,7 @@ async fn fetch_upgrade_manifest_inner(
         client,
         v2_manifest_url.as_str(),
         crate::manifest::UPGRADE_MANIFEST_MAX_BYTES,
-        "v2 upgrade manifest",
+        UpgradeManifestFile::ManifestV2,
     )
     .await?;
 
@@ -386,7 +377,7 @@ async fn fetch_upgrade_manifest_inner(
             client,
             v2_bundle_url.as_str(),
             UPGRADE_BUNDLE_MAX_BYTES,
-            "v2 upgrade manifest signature bundle",
+            UpgradeManifestFile::ManifestV2Signature,
         )
         .await?;
         verify(&v2_raw, &v2_bundle_raw).await?;
@@ -409,14 +400,14 @@ async fn fetch_upgrade_manifest_inner(
         client,
         manifest_url.as_str(),
         crate::manifest::UPGRADE_MANIFEST_MAX_BYTES,
-        "upgrade manifest",
+        UpgradeManifestFile::Manifest,
     )
     .await?;
     let bundle_raw = fetch_capped_bytes(
         client,
         bundle_url.as_str(),
         UPGRADE_BUNDLE_MAX_BYTES,
-        "upgrade manifest signature bundle",
+        UpgradeManifestFile::ManifestSignature,
     )
     .await?;
     verify(&manifest_raw, &bundle_raw).await?;
@@ -446,30 +437,29 @@ pub fn select_artifact(
     manifest: &UpgradeManifest,
     installation_kind: InstallationKind,
 ) -> Result<&UpgradeArtifact> {
-    let platform = match std::env::consts::OS {
-        "macos" => UpgradePlatform::Darwin,
-        "linux" => UpgradePlatform::Linux,
-        "windows" => UpgradePlatform::Windows,
-        os => {
-            return Err(Error::Validation(format!(
-                "no application upgrade artifact is available for operating system {os}"
-            )));
+    let platform = match current_os() {
+        InstallationOs::Macos => UpgradePlatform::Darwin,
+        InstallationOs::Linux => UpgradePlatform::Linux,
+        InstallationOs::Windows => UpgradePlatform::Windows,
+        InstallationOs::Other => {
+            return Err(ValidationFault::UnsupportedOperatingSystem {
+                os: std::env::consts::OS,
+            }
+            .into());
         }
     };
     let Some(arch) = host_architecture(std::env::consts::ARCH) else {
-        return Err(Error::Validation(format!(
-            "no application upgrade artifact is available for architecture {}",
-            std::env::consts::ARCH
-        )));
+        return Err(ValidationFault::UnsupportedArchitecture {
+            arch: std::env::consts::ARCH,
+        }
+        .into());
     };
     let channel = match installation_kind {
         InstallationKind::Portable => UpgradeChannel::Portable,
         InstallationKind::DirectMsi => UpgradeChannel::Msi,
         InstallationKind::MacosAppBundle => UpgradeChannel::App,
         _ => {
-            return Err(Error::Validation(
-                "application upgrade installation is not eligible".to_string(),
-            ));
+            return Err(ValidationFault::InstallationNotEligible.into());
         }
     };
     manifest
@@ -478,9 +468,7 @@ pub fn select_artifact(
         .find(|artifact| {
             artifact.platform == platform && artifact.arch == arch && artifact.channel == channel
         })
-        .ok_or_else(|| {
-            Error::Validation("no upgrade artifact is available for this platform".to_string())
-        })
+        .ok_or_else(|| ValidationFault::NoArtifactForPlatform.into())
 }
 
 /// Stream the artifact to `destination`, refusing anything that exceeds or
@@ -496,45 +484,33 @@ pub async fn download_artifact(
         .get(artifact_url_override.unwrap_or(&artifact.url))
         .send()
         .await
-        .map_err(|error| {
-            Error::Repository(format!("failed to download upgrade artifact: {error}"))
-        })?
+        .map_err(RepositoryFault::DownloadArtifact)?
         .error_for_status()
-        .map_err(|error| {
-            Error::Repository(format!("failed to download upgrade artifact: {error}"))
-        })?;
+        .map_err(RepositoryFault::DownloadArtifact)?;
     if response
         .content_length()
         .is_some_and(|content_length| content_length > artifact.size)
     {
-        return Err(Error::Validation(
-            "upgrade artifact exceeds the manifest size".to_string(),
-        ));
+        return Err(ValidationFault::ArtifactTooLarge.into());
     }
 
     let mut file = tokio::fs::File::create(destination)
         .await
-        .map_err(|error| {
-            Error::Repository(format!("failed to create upgrade staging file: {error}"))
-        })?;
+        .map_err(RepositoryFault::CreateStagingFile)?;
     let mut downloaded = 0_u64;
     let mut hasher = blake3::Hasher::new();
     let mut last_progress = Instant::now() - DOWNLOAD_PROGRESS_INTERVAL;
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| {
-            Error::Repository(format!("failed to read upgrade artifact response: {error}"))
-        })?;
+        let chunk = chunk.map_err(RepositoryFault::ReadArtifactResponse)?;
         let next_downloaded =
             downloaded.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if next_downloaded > artifact.size {
-            return Err(Error::Validation(
-                "upgrade artifact exceeds the manifest size".to_string(),
-            ));
+            return Err(ValidationFault::ArtifactTooLarge.into());
         }
-        file.write_all(&chunk).await.map_err(|error| {
-            Error::Repository(format!("failed to write upgrade staging file: {error}"))
-        })?;
+        file.write_all(&chunk)
+            .await
+            .map_err(RepositoryFault::WriteStagingFile)?;
         hasher.update(&chunk);
         downloaded = next_downloaded;
         if last_progress.elapsed() >= DOWNLOAD_PROGRESS_INTERVAL {
@@ -542,44 +518,40 @@ pub async fn download_artifact(
             last_progress = Instant::now();
         }
     }
-    file.flush().await.map_err(|error| {
-        Error::Repository(format!("failed to flush upgrade staging file: {error}"))
-    })?;
+    file.flush()
+        .await
+        .map_err(RepositoryFault::FlushStagingFile)?;
     if downloaded != artifact.size {
-        return Err(Error::Validation(format!(
-            "upgrade artifact size mismatch: expected {} bytes, received {downloaded}",
-            artifact.size
-        )));
+        return Err(ValidationFault::ArtifactSizeMismatch {
+            expected: artifact.size,
+            received: downloaded,
+        }
+        .into());
     }
-    let expected_hash = blake3::Hash::from_hex(&artifact.blake3)
-        .map_err(|error| Error::Validation(format!("invalid manifest BLAKE3 hash: {error}")))?;
+    let expected_hash =
+        blake3::Hash::from_hex(&artifact.blake3).map_err(ValidationFault::InvalidManifestHash)?;
     if hasher.finalize() != expected_hash {
-        return Err(Error::Validation(
-            "upgrade artifact BLAKE3 hash does not match the manifest".to_string(),
-        ));
+        return Err(ValidationFault::ArtifactHashMismatch.into());
     }
     progress.report(downloaded, artifact.size).await
 }
 
 /// Re-hash the artifact on disk against the signed manifest.
 pub fn verify_artifact_hash(path: &Path, artifact: &UpgradeArtifact) -> Result<()> {
-    let mut file = fs::File::open(path)
-        .map_err(|error| Error::Repository(format!("failed to open upgrade artifact: {error}")))?;
+    let mut file = fs::File::open(path).map_err(RepositoryFault::OpenArtifact)?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0_u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer).map_err(|error| {
-            Error::Repository(format!("failed to read upgrade artifact: {error}"))
-        })?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(RepositoryFault::ReadArtifact)?;
         if read == 0 {
             break;
         }
         hasher.update(&buffer[..read]);
     }
     if hasher.finalize().to_hex().as_str() != artifact.blake3 {
-        return Err(Error::Validation(
-            "upgrade artifact BLAKE3 hash does not match the manifest".to_string(),
-        ));
+        return Err(ValidationFault::ArtifactHashMismatch.into());
     }
     Ok(())
 }
@@ -594,8 +566,7 @@ pub fn validate_archive_members(path: &Path, artifact: &UpgradeArtifact) -> Resu
 }
 
 fn validate_tar_members(path: &Path, artifact: &UpgradeArtifact) -> Result<()> {
-    let file = fs::File::open(path)
-        .map_err(|error| Error::Repository(format!("failed to open upgrade archive: {error}")))?;
+    let file = fs::File::open(path).map_err(RepositoryFault::OpenArchive)?;
     let mut archive = tar::Archive::new(GzDecoder::new(file));
     let mut actual = BTreeMap::new();
     for entry in archive.entries().map_err(archive_error)? {
@@ -608,15 +579,17 @@ fn validate_tar_members(path: &Path, artifact: &UpgradeArtifact) -> Result<()> {
             continue;
         }
         if !entry.header().entry_type().is_file() {
-            return Err(Error::Validation(format!(
-                "upgrade archive member '{member_path}' is not a regular file"
-            )));
+            return Err(ArchiveFault::NotRegularFile {
+                member: member_path,
+            }
+            .into());
         }
         let size = entry.size();
         if actual.insert(member_path.clone(), size).is_some() {
-            return Err(Error::Validation(format!(
-                "upgrade archive has duplicate member '{member_path}'"
-            )));
+            return Err(ArchiveFault::DuplicateMember {
+                member: member_path,
+            }
+            .into());
         }
     }
     ensure_member_set_matches(&actual, artifact)
@@ -632,20 +605,14 @@ fn ensure_member_set_matches(
         .map(|member| (member.path.clone(), member.size))
         .collect::<BTreeMap<_, _>>();
     if actual != &expected {
-        return Err(Error::Validation(
-            "upgrade archive members do not exactly match the signed manifest".to_string(),
-        ));
+        return Err(ArchiveFault::MemberSetMismatch.into());
     }
     Ok(())
 }
 
 /// Extract the archive, admitting only members the signed manifest names.
 pub fn extract_archive(path: &Path, artifact: &UpgradeArtifact, destination: &Path) -> Result<()> {
-    fs::create_dir_all(destination).map_err(|error| {
-        Error::Repository(format!(
-            "failed to create extracted upgrade directory: {error}"
-        ))
-    })?;
+    fs::create_dir_all(destination).map_err(RepositoryFault::CreateExtractedDirectory)?;
     match artifact.archive {
         UpgradeArchive::TarGz => extract_tar(path, artifact, destination),
         UpgradeArchive::Msi => Ok(()),
@@ -653,8 +620,7 @@ pub fn extract_archive(path: &Path, artifact: &UpgradeArtifact, destination: &Pa
 }
 
 fn extract_tar(path: &Path, artifact: &UpgradeArtifact, destination: &Path) -> Result<()> {
-    let file = fs::File::open(path)
-        .map_err(|error| Error::Repository(format!("failed to open upgrade archive: {error}")))?;
+    let file = fs::File::open(path).map_err(RepositoryFault::OpenArchive)?;
     let mut archive = tar::Archive::new(GzDecoder::new(file));
     let expected = artifact_member_paths(artifact);
     for entry in archive.entries().map_err(archive_error)? {
@@ -669,13 +635,16 @@ fn extract_tar(path: &Path, artifact: &UpgradeArtifact, destination: &Path) -> R
         if entry.header().entry_type().is_dir() && allows_directory_entries(artifact) {
             continue;
         }
-        let member = expected.get(&member_path).ok_or_else(|| {
-            Error::Validation(format!("unexpected upgrade archive member '{member_path}'"))
-        })?;
+        let member = expected
+            .get(&member_path)
+            .ok_or_else(|| ArchiveFault::UnexpectedMember {
+                member: member_path.clone(),
+            })?;
         if !entry.header().entry_type().is_file() || entry.size() != member.size {
-            return Err(Error::Validation(format!(
-                "invalid upgrade archive member '{member_path}'"
-            )));
+            return Err(ArchiveFault::InvalidMember {
+                member: member_path,
+            }
+            .into());
         }
         let output = destination.join(&member_path);
         if let Some(parent) = output.parent() {
@@ -738,9 +707,7 @@ fn archive_member_path(path: &Path) -> Result<String> {
             .first()
             .is_some_and(|byte| byte.is_ascii_alphabetic());
     if path.is_absolute() || raw.starts_with('\\') || raw.contains('\\') || windows_drive_prefix {
-        return Err(Error::Validation(
-            "upgrade archive contains an absolute member path".to_string(),
-        ));
+        return Err(ArchiveFault::AbsolutePath.into());
     }
     let mut components = Vec::new();
     for component in path.components() {
@@ -750,16 +717,12 @@ fn archive_member_path(path: &Path) -> Result<String> {
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(Error::Validation(
-                    "upgrade archive contains an unsafe member path".to_string(),
-                ));
+                return Err(ArchiveFault::UnsafePath.into());
             }
         }
     }
     if components.is_empty() {
-        return Err(Error::Validation(
-            "upgrade archive contains an empty member path".to_string(),
-        ));
+        return Err(ArchiveFault::EmptyPath.into());
     }
     Ok(components.join("/"))
 }
@@ -773,11 +736,8 @@ fn set_extracted_permissions(path: &Path, mode: u32, executable: bool) -> Result
     } else {
         mode & !0o111
     };
-    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777)).map_err(|error| {
-        Error::Repository(format!(
-            "failed to set extracted upgrade permissions: {error}"
-        ))
-    })
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o7777))
+        .map_err(|error| Error::from(RepositoryFault::SetExtractedPermissions(error)))
 }
 
 #[cfg(not(unix))]
@@ -799,30 +759,21 @@ pub fn portable_upgrade_paths(
     #[cfg(unix)]
     {
         if installation_kind != InstallationKind::Portable {
-            return Err(Error::Validation(
-                "portable replacement is only available for portable installations".to_string(),
-            ));
+            return Err(ValidationFault::NotPortable.into());
         }
         let executable_path = executable_path
             .map(Path::to_path_buf)
             .or_else(|| std::env::current_exe().ok())
-            .ok_or_else(|| {
-                Error::Repository("failed to resolve the running executable path".to_string())
-            })?;
+            .ok_or(RepositoryFault::ResolveExecutable)?;
         if executable_path.parent().is_none() {
-            return Err(Error::Validation(
-                "running executable has no parent directory".to_string(),
-            ));
+            return Err(ValidationFault::ExecutableHasNoParent.into());
         }
         let backup_path = PathBuf::from(format!(
             "{}.pre-upgrade-{current_version}",
             executable_path.display()
         ));
         if backup_path.exists() {
-            return Err(Error::Validation(format!(
-                "refusing to overwrite existing application backup '{}'",
-                backup_path.display()
-            )));
+            return Err(ValidationFault::BackupExists { path: backup_path }.into());
         }
         Ok(PortableUpgradePaths {
             executable_path,
@@ -832,9 +783,7 @@ pub fn portable_upgrade_paths(
     #[cfg(not(unix))]
     {
         let _ = (installation_kind, executable_path, current_version);
-        Err(Error::Validation(
-            "portable replacement is not available on this platform".to_string(),
-        ))
+        Err(ValidationFault::PortableUnavailable.into())
     }
 }
 
@@ -856,14 +805,13 @@ where
 {
     #[cfg(unix)]
     {
-        let executable_dir = paths.executable_path.parent().ok_or_else(|| {
-            Error::Validation("running executable has no parent directory".to_string())
-        })?;
+        let executable_dir = paths
+            .executable_path
+            .parent()
+            .ok_or_else(|| Error::from(ValidationFault::ExecutableHasNoParent))?;
         let new_binary = find_upgraded_executable(extracted_dir, artifact, &paths.executable_path)?;
         let new_binary_size = fs::metadata(&new_binary)
-            .map_err(|error| {
-                Error::Repository(format!("failed to stat upgraded executable: {error}"))
-            })?
+            .map_err(|error| Error::from(RepositoryFault::StatUpgradedExecutable(error)))?
             .len();
         ensure_available_space(
             executable_dir,
@@ -873,30 +821,24 @@ where
             "{}{expected_version}",
             product.staged_replacement_prefix
         ));
-        fs::copy(&new_binary, &new_path).map_err(|error| {
-            Error::Repository(format!("failed to stage replacement executable: {error}"))
-        })?;
+        fs::copy(&new_binary, &new_path)
+            .map_err(|error| Error::from(RepositoryFault::StageReplacement(error)))?;
         if let Err(error) = rename(&paths.executable_path, &paths.backup_path) {
             let _ = fs::remove_file(&new_path);
-            return Err(Error::Repository(format!(
-                "failed to retain current executable backup: {error}"
-            ))
-            .into());
+            return Err(Error::from(RepositoryFault::RetainExecutable(error)).into());
         }
         if let Err(error) = rename(&new_path, &paths.executable_path) {
             return match rename(&paths.backup_path, &paths.executable_path) {
                 Ok(()) => {
                     let _ = fs::remove_file(&new_path);
-                    Err(Error::Repository(format!(
-                        "failed to replace application executable: {error}; the previous executable was restored"
-                    ))
-                    .into())
+                    Err(Error::from(RepositoryFault::ReplaceExecutable(error)).into())
                 }
                 Err(rollback_error) => Err(PortablePromotionFailure::RecoveryRequired(
-                    Error::Repository(format!(
-                        "failed to replace application executable: {error}; failed to restore the previous executable from '{}': {rollback_error}",
-                        paths.backup_path.display()
-                    )),
+                    Error::from(RepositoryFault::ReplaceExecutableNotRestored {
+                        error,
+                        backup_path: paths.backup_path.clone(),
+                        rollback_error,
+                    }),
                 )),
             };
         }
@@ -913,10 +855,7 @@ where
             ensure_available_space,
             rename,
         );
-        Err(
-            Error::Validation("portable replacement is not available on this platform".to_string())
-                .into(),
-        )
+        Err(Error::from(ValidationFault::PortableUnavailable).into())
     }
 }
 
@@ -936,23 +875,22 @@ where
     R: Fn(&Path, &Path) -> std::io::Result<()>,
 {
     let outcome = match rename(&paths.backup_path, &paths.executable_path) {
-        Ok(()) => {
-            let mut outcome = "the previous executable was restored".to_string();
-            if let Err(cleanup_error) = crate::journal::remove_file_if_exists(journal_path) {
-                outcome.push_str(&format!(
-                    "; the application upgrade journal could not be removed: {cleanup_error}"
-                ));
-            }
-            outcome
-        }
-        Err(rollback_error) => format!(
-            "the previous executable could not be restored from '{}': {rollback_error}; the recovery journal was retained",
-            paths.backup_path.display()
-        ),
+        Ok(()) => match crate::journal::remove_file_if_exists(journal_path) {
+            Ok(()) => RollbackOutcome::Restored,
+            Err(cleanup_error) => RollbackOutcome::RestoredJournalLeft {
+                error: Box::new(cleanup_error),
+            },
+        },
+        Err(rollback_error) => RollbackOutcome::NotRestored {
+            backup_path: paths.backup_path.clone(),
+            error: rollback_error,
+        },
     };
-    Error::Repository(format!(
-        "application upgrade failed after the executable was replaced: {error}; {outcome}"
-    ))
+    Error::from(RepositoryFault::FailedAfterPromotion {
+        replaced: PromotedInstall::Executable,
+        error: Box::new(error),
+        outcome,
+    })
 }
 
 #[cfg(unix)]
@@ -973,11 +911,7 @@ fn find_upgraded_executable(
         .collect::<Vec<_>>();
     let selected = exact
         .or_else(|| (candidates.len() == 1).then_some(candidates[0]))
-        .ok_or_else(|| {
-            Error::Validation(
-                "upgrade archive does not identify a unique replacement executable".to_string(),
-            )
-        })?;
+        .ok_or(ArchiveFault::NoUniqueExecutable)?;
     Ok(extracted_dir.join(&selected.path))
 }
 
@@ -985,19 +919,12 @@ fn find_upgraded_executable(
 /// supports it.
 pub fn recreate_staging_dir(path: &Path) -> Result<()> {
     crate::journal::remove_dir_if_exists(path)?;
-    fs::create_dir_all(path).map_err(|error| {
-        Error::Repository(format!(
-            "failed to create upgrade staging directory: {error}"
-        ))
-    })?;
+    fs::create_dir_all(path).map_err(RepositoryFault::CreateStagingDirectory)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            Error::Repository(format!(
-                "failed to protect upgrade staging directory: {error}"
-            ))
-        })?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(RepositoryFault::ProtectStagingDirectory)?;
     }
     Ok(())
 }
@@ -1026,8 +953,8 @@ pub fn canonical_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn archive_error(error: impl std::fmt::Display) -> Error {
-    Error::Validation(format!("invalid upgrade archive: {error}"))
+fn archive_error(error: std::io::Error) -> Error {
+    Error::from(ArchiveFault::Invalid(error))
 }
 
 #[cfg(test)]
@@ -1169,14 +1096,20 @@ pub(crate) mod tests {
     #[test]
     fn archive_member_paths_reject_parent_components() {
         let error = archive_member_path(Path::new("bin/../exampleapp")).expect_err("unsafe path");
-        assert!(error.to_string().contains("unsafe member path"));
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::Archive(ArchiveFault::UnsafePath))
+        ));
     }
 
     #[test]
     fn archive_member_paths_reject_windows_paths_on_all_platforms() {
         for path in ["C:\\exampleapp", "bin\\exampleapp"] {
             let error = archive_member_path(Path::new(path)).expect_err("unsafe path");
-            assert!(error.to_string().contains("absolute member path"));
+            assert!(matches!(
+                error,
+                Error::Validation(ValidationFault::Archive(ArchiveFault::AbsolutePath))
+            ));
         }
     }
 
@@ -1203,7 +1136,10 @@ pub(crate) mod tests {
         let mismatch = portable_tar_artifact(bytes.len() as u64 + 1);
         let error = validate_archive_members(&archive_path, &mismatch)
             .expect_err("signed member size must match");
-        assert!(error.to_string().contains("do not exactly match"));
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::Archive(ArchiveFault::MemberSetMismatch))
+        ));
     }
 
     /// `tar -C dir .` writes the directory it was pointed at as a `./` entry,
@@ -1262,12 +1198,11 @@ pub(crate) mod tests {
         // A member the manifest never signed.
         let mut missing = artifact.clone();
         missing.members.retain(|member| member.path != "LICENSE");
-        assert!(
+        assert!(matches!(
             validate_archive_members(&archive_path, &missing)
-                .expect_err("unsigned member is rejected")
-                .to_string()
-                .contains("do not exactly match")
-        );
+                .expect_err("unsigned member is rejected"),
+            Error::Validation(ValidationFault::Archive(ArchiveFault::MemberSetMismatch))
+        ));
 
         // A signed member the archive does not carry.
         let mut extra = artifact.clone();
@@ -1277,12 +1212,10 @@ pub(crate) mod tests {
         extra
             .members
             .sort_by(|left, right| left.path.cmp(&right.path));
-        assert!(
-            validate_archive_members(&archive_path, &extra)
-                .expect_err("absent member is rejected")
-                .to_string()
-                .contains("do not exactly match")
-        );
+        assert!(matches!(
+            validate_archive_members(&archive_path, &extra).expect_err("absent member is rejected"),
+            Error::Validation(ValidationFault::Archive(ArchiveFault::MemberSetMismatch))
+        ));
 
         // A member whose length differs from the signed length.
         let mut resized = artifact.clone();
@@ -1292,12 +1225,11 @@ pub(crate) mod tests {
             .find(|member| member.path == "exampleapp.exe")
             .expect("backend member")
             .size += 1;
-        assert!(
+        assert!(matches!(
             validate_archive_members(&archive_path, &resized)
-                .expect_err("resized member is rejected")
-                .to_string()
-                .contains("do not exactly match")
-        );
+                .expect_err("resized member is rejected"),
+            Error::Validation(ValidationFault::Archive(ArchiveFault::MemberSetMismatch))
+        ));
     }
 
     #[test]
@@ -1309,12 +1241,13 @@ pub(crate) mod tests {
         let mut duplicated = WINDOWS_ARCHIVE_MEMBERS.to_vec();
         duplicated.push(("exampleapp.exe", b"windows backend".as_slice(), 0o755));
         let duplicate_path = write_windows_archive(&temp.path().join("duplicate"), &duplicated);
-        assert!(
+        assert!(matches!(
             validate_archive_members(&duplicate_path, &artifact)
-                .expect_err("duplicate member is rejected")
-                .to_string()
-                .contains("duplicate member")
-        );
+                .expect_err("duplicate member is rejected"),
+            Error::Validation(ValidationFault::Archive(
+                ArchiveFault::DuplicateMember { .. }
+            ))
+        ));
 
         let directory_path = temp.path().join("directory");
         fs::create_dir_all(&directory_path).expect("create archive directory");
@@ -1336,12 +1269,13 @@ pub(crate) mod tests {
             .expect("finish tar")
             .finish()
             .expect("finish gzip");
-        assert!(
+        assert!(matches!(
             validate_archive_members(&archive_path, &artifact)
-                .expect_err("directory entry is rejected")
-                .to_string()
-                .contains("is not a regular file")
-        );
+                .expect_err("directory entry is rejected"),
+            Error::Validation(ValidationFault::Archive(
+                ArchiveFault::NotRegularFile { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -1357,12 +1291,10 @@ pub(crate) mod tests {
         verify_artifact_hash(&archive_path, &artifact).expect("hash matches the manifest");
 
         artifact.blake3 = blake3::hash(b"other bytes").to_hex().to_string();
-        assert!(
-            verify_artifact_hash(&archive_path, &artifact)
-                .expect_err("hash mismatch is rejected")
-                .to_string()
-                .contains("BLAKE3 hash does not match")
-        );
+        assert!(matches!(
+            verify_artifact_hash(&archive_path, &artifact).expect_err("hash mismatch is rejected"),
+            Error::Validation(ValidationFault::ArtifactHashMismatch)
+        ));
     }
 
     #[test]
@@ -1376,11 +1308,12 @@ pub(crate) mod tests {
             .retain(|member| member.path != "README.txt");
         let error = extract_archive(&archive_path, &artifact, &temp.path().join("extracted"))
             .expect_err("unsigned member is rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("unexpected upgrade archive member")
-        );
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::Archive(
+                ArchiveFault::UnexpectedMember { .. }
+            ))
+        ));
 
         let mut resized =
             windows_portable_artifact(windows_manifest_members(&WINDOWS_ARCHIVE_MEMBERS));
@@ -1392,7 +1325,10 @@ pub(crate) mod tests {
             .size += 1;
         let error = extract_archive(&archive_path, &resized, &temp.path().join("resized"))
             .expect_err("resized member is rejected");
-        assert!(error.to_string().contains("invalid upgrade archive member"));
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::Archive(ArchiveFault::InvalidMember { .. }))
+        ));
     }
 
     #[test]
@@ -1436,10 +1372,9 @@ pub(crate) mod tests {
         )
         .await
         .expect_err("garbage signature bundle must be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("upgrade manifest signature verification failed")
-        );
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationFault::ManifestSignature(_))
+        ));
     }
 }

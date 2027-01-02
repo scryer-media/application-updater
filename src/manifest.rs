@@ -40,7 +40,8 @@ use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
-use crate::{Error, ProductDescriptor, Result};
+use crate::fault::ManifestFault;
+use crate::{ProductDescriptor, Result};
 
 /// The maximum accepted signed upgrade-manifest size in bytes.
 pub const UPGRADE_MANIFEST_MAX_BYTES: u64 = 262_144;
@@ -210,19 +211,20 @@ pub fn parse_and_validate_upgrade_manifest(
     raw: &[u8],
 ) -> Result<UpgradeManifest> {
     if raw.len() as u64 > UPGRADE_MANIFEST_MAX_BYTES {
-        return Err(Error::Validation(format!(
-            "upgrade manifest exceeds the maximum size of {UPGRADE_MANIFEST_MAX_BYTES} bytes"
-        )));
+        return Err(ManifestFault::TooLarge {
+            max: UPGRADE_MANIFEST_MAX_BYTES,
+        }
+        .into());
     }
 
-    let manifest = serde_json::from_slice::<UpgradeManifest>(raw)
-        .map_err(|error| Error::Validation(format!("invalid upgrade manifest JSON: {error}")))?;
+    let manifest = serde_json::from_slice::<UpgradeManifest>(raw).map_err(ManifestFault::Json)?;
 
     if manifest.schema != product.manifest_schema {
-        return Err(Error::Validation(format!(
-            "unsupported upgrade manifest schema '{}'; expected '{}'",
-            manifest.schema, product.manifest_schema
-        )));
+        return Err(ManifestFault::UnsupportedSchema {
+            found: manifest.schema,
+            expected: product.manifest_schema,
+        }
+        .into());
     }
     validate_manifest_identity(&manifest.tag, &manifest.version)?;
 
@@ -233,10 +235,11 @@ pub fn parse_and_validate_upgrade_manifest(
         // clients — which reject the whole manifest on an unknown enum — would
         // choke on. v2 is where new channels live.
         if artifact.channel.is_post_v1() {
-            return Err(Error::Validation(format!(
-                "upgrade manifest artifact {artifact_index} channel '{}' is not part of the v1 manifest schema",
-                artifact.channel.as_str()
-            )));
+            return Err(ManifestFault::ChannelAfterV1 {
+                index: artifact_index,
+                channel: artifact.channel,
+            }
+            .into());
         }
         validate_artifact(product, artifact, artifact_index, &manifest.tag)?;
     }
@@ -459,13 +462,14 @@ pub fn parse_and_validate_upgrade_manifest_v2(
     raw: &[u8],
 ) -> Result<ValidatedUpgradeManifestV2> {
     if raw.len() as u64 > UPGRADE_MANIFEST_MAX_BYTES {
-        return Err(Error::Validation(format!(
-            "upgrade manifest exceeds the maximum size of {UPGRADE_MANIFEST_MAX_BYTES} bytes"
-        )));
+        return Err(ManifestFault::TooLarge {
+            max: UPGRADE_MANIFEST_MAX_BYTES,
+        }
+        .into());
     }
 
-    let envelope = serde_json::from_slice::<UpgradeManifestV2Envelope>(raw)
-        .map_err(|error| Error::Validation(format!("invalid upgrade manifest JSON: {error}")))?;
+    let envelope =
+        serde_json::from_slice::<UpgradeManifestV2Envelope>(raw).map_err(ManifestFault::Json)?;
 
     // Artifacts are read one at a time so that a future kind of artifact may
     // differ in shape, not only in its enum values: an entry this client
@@ -478,9 +482,11 @@ pub fn parse_and_validate_upgrade_manifest_v2(
         match serde_json::from_value::<UpgradeArtifactV2>(value.clone()) {
             Ok(artifact) => artifacts.push(artifact),
             Err(error) if claims_a_known_kind(&value) => {
-                return Err(Error::Validation(format!(
-                    "invalid upgrade manifest artifact {artifact_index}: {error}"
-                )));
+                return Err(ManifestFault::InvalidArtifact {
+                    index: artifact_index,
+                    error,
+                }
+                .into());
             }
             Err(_) => opaque_artifacts.push(value),
         }
@@ -493,10 +499,11 @@ pub fn parse_and_validate_upgrade_manifest_v2(
     };
 
     if published.schema != product.manifest_v2_schema {
-        return Err(Error::Validation(format!(
-            "unsupported upgrade manifest schema '{}'; expected '{}'",
-            published.schema, product.manifest_v2_schema
-        )));
+        return Err(ManifestFault::UnsupportedSchema {
+            found: published.schema,
+            expected: product.manifest_v2_schema,
+        }
+        .into());
     }
     validate_manifest_identity(&published.tag, &published.version)?;
 
@@ -551,25 +558,14 @@ fn claims_a_known_kind(value: &serde_json::Value) -> bool {
 
 fn validate_manifest_identity(tag: &str, version: &str) -> Result<()> {
     if tag.is_empty() {
-        return Err(Error::Validation(
-            "upgrade manifest tag must not be empty".to_string(),
-        ));
+        return Err(ManifestFault::EmptyTag.into());
     }
     if version.is_empty() {
-        return Err(Error::Validation(
-            "upgrade manifest version must not be empty".to_string(),
-        ));
+        return Err(ManifestFault::EmptyVersion.into());
     }
-    let parsed = Version::parse(version).map_err(|error| {
-        Error::Validation(format!(
-            "upgrade manifest version must be a major.minor.patch semver: {error}"
-        ))
-    })?;
+    let parsed = Version::parse(version).map_err(ManifestFault::InvalidVersion)?;
     if !parsed.pre.is_empty() || !parsed.build.is_empty() {
-        return Err(Error::Validation(
-            "upgrade manifest version must be a major.minor.patch semver without prerelease or build metadata"
-                .to_string(),
-        ));
+        return Err(ManifestFault::PrereleaseVersion.into());
     }
     Ok(())
 }
@@ -579,16 +575,15 @@ fn validate_artifact_order(artifacts: &[UpgradeArtifact]) -> Result<()> {
         let previous = artifact_sort_key(&pair[0]);
         let current = artifact_sort_key(&pair[1]);
         if current == previous {
-            return Err(Error::Validation(format!(
-                "duplicate upgrade manifest artifact for platform '{}', arch '{}', and channel '{}'",
-                current.0, current.1, current.2
-            )));
+            return Err(ManifestFault::DuplicateArtifact {
+                platform: pair[1].platform,
+                arch: pair[1].arch,
+                channel: pair[1].channel,
+            }
+            .into());
         }
         if current < previous {
-            return Err(Error::Validation(
-                "upgrade manifest artifacts must be strictly sorted by platform, arch, and channel"
-                    .to_string(),
-            ));
+            return Err(ManifestFault::UnsortedArtifacts.into());
         }
     }
     Ok(())
@@ -609,60 +604,45 @@ fn validate_artifact(
     tag: &str,
 ) -> Result<()> {
     if artifact.asset_name.is_empty() {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {index} asset_name must not be empty"
-        )));
+        return Err(ManifestFault::EmptyAssetName { index }.into());
     }
 
-    let url = Url::parse(&artifact.url).map_err(|error| {
-        Error::Validation(format!(
-            "upgrade manifest artifact {index} has an invalid URL: {error}"
-        ))
-    })?;
+    let url =
+        Url::parse(&artifact.url).map_err(|error| ManifestFault::InvalidUrl { index, error })?;
     if url.scheme() != "https" {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {index} URL must use https"
-        )));
+        return Err(ManifestFault::UrlNotHttps { index }.into());
     }
     let expected_prefix = product.release_download_prefix(tag);
     if !artifact.url.starts_with(&expected_prefix) {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {index} URL must start with '{expected_prefix}'"
-        )));
+        return Err(ManifestFault::UrlPrefix {
+            index,
+            expected: expected_prefix,
+        }
+        .into());
     }
     if !artifact.url.ends_with(&artifact.asset_name) {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {index} URL must end with its asset_name"
-        )));
+        return Err(ManifestFault::UrlSuffix { index }.into());
     }
 
     if !is_lowercase_blake3_hex(&artifact.blake3) {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {index} blake3 must be 64 lowercase hexadecimal characters"
-        )));
+        return Err(ManifestFault::MalformedHash { index }.into());
     }
 
     match (artifact.channel, artifact.archive) {
         (UpgradeChannel::Msi, UpgradeArchive::Msi) => {
             if !artifact.members.is_empty() {
-                return Err(Error::Validation(format!(
-                    "upgrade manifest MSI artifact {index} must have no members"
-                )));
+                return Err(ManifestFault::MsiWithMembers { index }.into());
             }
         }
         (UpgradeChannel::Msi, _)
         | (UpgradeChannel::Portable, UpgradeArchive::Msi)
         | (UpgradeChannel::App, UpgradeArchive::Msi) => {
-            return Err(Error::Validation(format!(
-                "upgrade manifest artifact {index} channel and archive must both be MSI or both be non-MSI"
-            )));
+            return Err(ManifestFault::ChannelArchiveMismatch { index }.into());
         }
         (UpgradeChannel::Portable, UpgradeArchive::TarGz)
         | (UpgradeChannel::App, UpgradeArchive::TarGz) => {
             if artifact.members.is_empty() {
-                return Err(Error::Validation(format!(
-                    "upgrade manifest portable artifact {index} must have at least one member"
-                )));
+                return Err(ManifestFault::NoMembers { index }.into());
             }
             validate_members(&artifact.members, index)?;
         }
@@ -674,15 +654,17 @@ fn validate_artifact(
 fn validate_members(members: &[UpgradeArtifactMember], artifact_index: usize) -> Result<()> {
     for pair in members.windows(2) {
         if pair[1].path == pair[0].path {
-            return Err(Error::Validation(format!(
-                "upgrade manifest artifact {artifact_index} has duplicate member path '{}'",
-                pair[1].path
-            )));
+            return Err(ManifestFault::DuplicateMember {
+                index: artifact_index,
+                path: pair[1].path.clone(),
+            }
+            .into());
         }
         if pair[1].path < pair[0].path {
-            return Err(Error::Validation(format!(
-                "upgrade manifest artifact {artifact_index} members must be sorted by path"
-            )));
+            return Err(ManifestFault::UnsortedMembers {
+                index: artifact_index,
+            }
+            .into());
         }
     }
 
@@ -694,27 +676,34 @@ fn validate_members(members: &[UpgradeArtifactMember], artifact_index: usize) ->
 
 fn validate_member_path(path: &str, artifact_index: usize) -> Result<()> {
     if path.is_empty() {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {artifact_index} member path must not be empty"
-        )));
+        return Err(ManifestFault::EmptyMemberPath {
+            index: artifact_index,
+        }
+        .into());
     }
     if path.starts_with('/') || Path::new(path).is_absolute() || has_windows_drive_prefix(path) {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {artifact_index} member path must be relative: '{path}'"
-        )));
+        return Err(ManifestFault::AbsoluteMemberPath {
+            index: artifact_index,
+            path: path.to_string(),
+        }
+        .into());
     }
     if path.contains('\\') {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {artifact_index} member path must not contain backslashes: '{path}'"
-        )));
+        return Err(ManifestFault::MemberPathBackslash {
+            index: artifact_index,
+            path: path.to_string(),
+        }
+        .into());
     }
     if Path::new(path)
         .components()
         .any(|component| component == Component::ParentDir)
     {
-        return Err(Error::Validation(format!(
-            "upgrade manifest artifact {artifact_index} member path must not contain '..': '{path}'"
-        )));
+        return Err(ManifestFault::MemberPathParent {
+            index: artifact_index,
+            path: path.to_string(),
+        }
+        .into());
     }
     Ok(())
 }
@@ -734,6 +723,8 @@ fn is_lowercase_blake3_hex(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Error;
+    use crate::fault::ValidationFault;
     use crate::product::test_product::EXAMPLEAPP;
 
     const BLAKE3: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -792,14 +783,22 @@ mod tests {
         }
     }
 
-    fn assert_rejected(manifest: UpgradeManifest, expected: &str) {
+    type FaultCheck = fn(&ManifestFault) -> bool;
+
+    fn manifest_fault(error: Error) -> ManifestFault {
+        match error {
+            Error::Validation(ValidationFault::Manifest(fault)) => fault,
+            error => panic!("not a manifest fault: {error}"),
+        }
+    }
+
+    fn assert_rejected(manifest: UpgradeManifest, expected: FaultCheck) {
         let raw = serde_json::to_vec(&manifest).expect("serialize manifest");
-        let error = parse_and_validate_upgrade_manifest(&EXAMPLEAPP, &raw)
-            .expect_err("manifest is rejected");
-        assert!(
-            error.to_string().contains(expected),
-            "expected '{expected}' in '{error}'"
+        let fault = manifest_fault(
+            parse_and_validate_upgrade_manifest(&EXAMPLEAPP, &raw)
+                .expect_err("manifest is rejected"),
         );
+        assert!(expected(&fault), "{fault:?}");
     }
 
     #[test]
@@ -816,7 +815,12 @@ mod tests {
         let raw = vec![b' '; UPGRADE_MANIFEST_MAX_BYTES as usize + 1];
         let error =
             parse_and_validate_upgrade_manifest(&EXAMPLEAPP, &raw).expect_err("oversized manifest");
-        assert!(error.to_string().contains("exceeds the maximum size"));
+        assert!(matches!(
+            manifest_fault(error),
+            ManifestFault::TooLarge {
+                max: UPGRADE_MANIFEST_MAX_BYTES
+            }
+        ));
     }
 
     #[test]
@@ -826,76 +830,100 @@ mod tests {
         let raw = serde_json::to_vec(&value).expect("serialize JSON");
         let error =
             parse_and_validate_upgrade_manifest(&EXAMPLEAPP, &raw).expect_err("unknown field");
-        assert!(error.to_string().contains("invalid upgrade manifest JSON"));
+        assert!(matches!(manifest_fault(error), ManifestFault::Json(_)));
     }
 
     #[test]
     fn rejects_schema_and_version_violations() {
         let mut manifest = valid_manifest();
         manifest.schema = "other".to_string();
-        assert_rejected(manifest, "unsupported upgrade manifest schema");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::UnsupportedSchema { .. })
+        });
 
         let mut manifest = valid_manifest();
         manifest.tag.clear();
-        assert_rejected(manifest, "tag must not be empty");
+        assert_rejected(manifest, |fault| matches!(fault, ManifestFault::EmptyTag));
 
         let mut manifest = valid_manifest();
         manifest.version.clear();
-        assert_rejected(manifest, "version must not be empty");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::EmptyVersion)
+        });
 
         let mut manifest = valid_manifest();
         manifest.version = "1.2".to_string();
-        assert_rejected(manifest, "major.minor.patch semver");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::InvalidVersion(_))
+        });
 
         let mut manifest = valid_manifest();
         manifest.version = "1.2.3-rc.1".to_string();
-        assert_rejected(manifest, "without prerelease");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::PrereleaseVersion)
+        });
     }
 
     #[test]
     fn rejects_invalid_artifact_urls() {
         let mut manifest = valid_manifest();
         manifest.artifacts[0].url = "not a URL".to_string();
-        assert_rejected(manifest, "invalid URL");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::InvalidUrl { index: 0, .. })
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts[0].url = manifest.artifacts[0].url.replacen("https", "http", 1);
-        assert_rejected(manifest, "must use https");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::UrlNotHttps { index: 0 })
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts[0].url = manifest.artifacts[0]
             .url
             .replace(EXAMPLEAPP.release_repository, "other/repository");
-        assert_rejected(manifest, "must start with");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::UrlPrefix { index: 0, .. })
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts[0].asset_name = "other.tar.gz".to_string();
-        assert_rejected(manifest, "must end with its asset_name");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::UrlSuffix { index: 0 })
+        });
     }
 
     #[test]
     fn rejects_unsorted_or_duplicate_artifacts() {
         let mut manifest = valid_manifest();
         manifest.artifacts.swap(0, 1);
-        assert_rejected(manifest, "must be strictly sorted");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::UnsortedArtifacts)
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts.insert(
             1,
             portable_artifact(UpgradePlatform::Darwin, UpgradeArchitecture::Arm64),
         );
-        assert_rejected(manifest, "duplicate upgrade manifest artifact");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::DuplicateArtifact { .. })
+        });
     }
 
     #[test]
     fn rejects_inconsistent_archives_and_members() {
         let mut manifest = valid_manifest();
         manifest.artifacts[0].archive = UpgradeArchive::Msi;
-        assert_rejected(manifest, "channel and archive");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::ChannelArchiveMismatch { .. })
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts[2].archive = UpgradeArchive::TarGz;
-        assert_rejected(manifest, "channel and archive");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::ChannelArchiveMismatch { .. })
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts[2].members.push(UpgradeArtifactMember {
@@ -903,21 +931,37 @@ mod tests {
             size: 1,
             executable: false,
         });
-        assert_rejected(manifest, "MSI artifact");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::MsiWithMembers { index: 2 })
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts[0].members.clear();
-        assert_rejected(manifest, "at least one member");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::NoMembers { index: 0 })
+        });
     }
 
     #[test]
     fn rejects_unsafe_duplicate_or_unsorted_member_paths() {
         for (path, expected) in [
-            ("/absolute", "must be relative"),
-            ("C:/absolute", "must be relative"),
-            ("../parent", "must not contain '..'"),
-            ("bin\\exampleapp", "must not contain backslashes"),
-            ("", "must not be empty"),
+            (
+                "/absolute",
+                (|fault| matches!(fault, ManifestFault::AbsoluteMemberPath { index: 0, .. }))
+                    as FaultCheck,
+            ),
+            ("C:/absolute", |fault| {
+                matches!(fault, ManifestFault::AbsoluteMemberPath { index: 0, .. })
+            }),
+            ("../parent", |fault| {
+                matches!(fault, ManifestFault::MemberPathParent { index: 0, .. })
+            }),
+            ("bin\\exampleapp", |fault| {
+                matches!(fault, ManifestFault::MemberPathBackslash { index: 0, .. })
+            }),
+            ("", |fault| {
+                matches!(fault, ManifestFault::EmptyMemberPath { index: 0 })
+            }),
         ] {
             let mut manifest = valid_manifest();
             manifest.artifacts[0].members[0].path = path.to_string();
@@ -930,7 +974,9 @@ mod tests {
             size: 1,
             executable: false,
         });
-        assert_rejected(manifest, "duplicate member path");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::DuplicateMember { index: 0, .. })
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts[0].members.insert(
@@ -941,7 +987,9 @@ mod tests {
                 executable: false,
             },
         );
-        assert_rejected(manifest, "members must be sorted");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::UnsortedMembers { index: 0 })
+        });
     }
 
     #[test]
@@ -951,22 +999,23 @@ mod tests {
         let raw = serde_json::to_vec(&value).expect("serialize JSON");
         let error = parse_and_validate_upgrade_manifest(&EXAMPLEAPP, &raw)
             .expect_err("zip is not a container");
-        assert!(
-            error.to_string().contains("invalid upgrade manifest JSON"),
-            "expected a JSON decode failure, got '{error}'"
-        );
+        assert!(matches!(manifest_fault(error), ManifestFault::Json(_)));
     }
 
     #[test]
     fn rejects_malformed_blake3_values() {
         let mut manifest = valid_manifest();
         manifest.artifacts[0].blake3 = "abc".to_string();
-        assert_rejected(manifest, "64 lowercase hexadecimal");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::MalformedHash { index: 0 })
+        });
 
         let mut manifest = valid_manifest();
         manifest.artifacts[0].blake3 =
             "A23456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
-        assert_rejected(manifest, "64 lowercase hexadecimal");
+        assert_rejected(manifest, |fault| {
+            matches!(fault, ManifestFault::MalformedHash { index: 0 })
+        });
     }
 
     /// v1 is frozen. A publisher that puts v2-only content in a v1 document has
@@ -976,7 +1025,15 @@ mod tests {
     fn v1_refuses_a_channel_introduced_after_it() {
         let mut manifest = valid_manifest();
         manifest.artifacts[0].channel = UpgradeChannel::App;
-        assert_rejected(manifest, "not part of the v1 manifest schema");
+        assert_rejected(manifest, |fault| {
+            matches!(
+                fault,
+                ManifestFault::ChannelAfterV1 {
+                    index: 0,
+                    channel: UpgradeChannel::App
+                }
+            )
+        });
     }
 
     // -------------------------------------------------------------------
@@ -1032,11 +1089,10 @@ mod tests {
     fn v2_rejects_the_v1_schema_string() {
         let value = serde_json::to_value(valid_manifest()).expect("serialize manifest");
         let error = parse_v2(&value).expect_err("the v1 schema is not a v2 manifest");
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported upgrade manifest schema")
-        );
+        assert!(matches!(
+            manifest_fault(error),
+            ManifestFault::UnsupportedSchema { .. }
+        ));
     }
 
     /// The whole point of v2: a document written by a newer publisher — with
@@ -1110,14 +1166,14 @@ mod tests {
                 Box::new(|value: &mut serde_json::Value| {
                     value["artifacts"][0]["blake3"] = serde_json::json!("abc");
                 }) as Box<dyn Fn(&mut serde_json::Value)>,
-                "64 lowercase hexadecimal",
+                (|fault| matches!(fault, ManifestFault::MalformedHash { index: 0 })) as FaultCheck,
             ),
             (
                 Box::new(|value: &mut serde_json::Value| {
                     value["artifacts"][0]["url"] =
                         serde_json::json!("https://example.invalid/elsewhere.tar.gz");
                 }),
-                "must start with",
+                |fault| matches!(fault, ManifestFault::UrlPrefix { index: 0, .. }),
             ),
             (
                 Box::new(|value: &mut serde_json::Value| {
@@ -1126,20 +1182,20 @@ mod tests {
                         EXAMPLEAPP.release_download_prefix("v1.2.3")
                     ));
                 }),
-                "must end with its asset_name",
+                |fault| matches!(fault, ManifestFault::UrlSuffix { index: 0 }),
             ),
             (
                 Box::new(|value: &mut serde_json::Value| {
                     value["artifacts"][0]["members"][0]["path"] = serde_json::json!("../escape");
                 }),
-                "must not contain '..'",
+                |fault| matches!(fault, ManifestFault::MemberPathParent { index: 0, .. }),
             ),
             (
                 Box::new(|value: &mut serde_json::Value| {
                     let artifacts = value["artifacts"].as_array_mut().expect("artifacts");
                     artifacts.swap(0, 1);
                 }),
-                "must be strictly sorted",
+                |fault| matches!(fault, ManifestFault::UnsortedArtifacts),
             ),
             (
                 Box::new(|value: &mut serde_json::Value| {
@@ -1149,22 +1205,21 @@ mod tests {
                         .expect("artifacts")
                         .insert(1, duplicate);
                 }),
-                "duplicate upgrade manifest artifact",
+                |fault| matches!(fault, ManifestFault::DuplicateArtifact { .. }),
             ),
             (
                 Box::new(|value: &mut serde_json::Value| {
                     value["version"] = serde_json::json!("1.2.3-rc.1");
                 }),
-                "without prerelease",
+                |fault| matches!(fault, ManifestFault::PrereleaseVersion),
             ),
         ] {
             let mut value = v2_of(&valid_manifest());
             mutate(&mut value);
-            let error = parse_v2(&value).expect_err("an understood artifact is validated strictly");
-            assert!(
-                error.to_string().contains(expected),
-                "expected '{expected}' in '{error}'"
+            let fault = manifest_fault(
+                parse_v2(&value).expect_err("an understood artifact is validated strictly"),
             );
+            assert!(expected(&fault), "{fault:?}");
         }
     }
 
@@ -1222,7 +1277,10 @@ mod tests {
             .expect("artifact")
             .remove("blake3");
         let error = parse_v2(&value).expect_err("a known kind must have the known shape");
-        assert!(error.to_string().contains("artifact 0"), "{error}");
+        assert!(matches!(
+            manifest_fault(error),
+            ManifestFault::InvalidArtifact { index: 0, .. }
+        ));
     }
 
     #[test]
@@ -1230,7 +1288,12 @@ mod tests {
         let raw = vec![b' '; UPGRADE_MANIFEST_MAX_BYTES as usize + 1];
         let error = parse_and_validate_upgrade_manifest_v2(&EXAMPLEAPP, &raw)
             .expect_err("oversized manifest");
-        assert!(error.to_string().contains("exceeds the maximum size"));
+        assert!(matches!(
+            manifest_fault(error),
+            ManifestFault::TooLarge {
+                max: UPGRADE_MANIFEST_MAX_BYTES
+            }
+        ));
     }
 
     #[test]

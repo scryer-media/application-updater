@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ProductDescriptor;
 use crate::installation::{
-    InstallationAssessment, InstallationEvidence, InstallationOs, classify_installation,
-    is_app_translocated, macos_app_bundle_path,
+    DistributionPackage, InstallationAssessment, InstallationEvidence, InstallationOs,
+    WindowsDistributionOwner, classify_installation, is_app_translocated, macos_app_bundle_path,
 };
 
 static WRITABILITY_PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -40,13 +40,15 @@ pub fn collect_installation_assessment(product: &ProductDescriptor) -> Installat
         });
 
     let evidence = InstallationEvidence {
-        disable_self_upgrade: env::var(product.disable_self_upgrade_env).ok(),
+        disable_self_upgrade: env_marker_enabled(product.disable_self_upgrade_env),
         macos_app_bundle_parent_writable: bundle_probe
             .is_some_and(|(_, probe)| probe == DirectoryProbe::Writable),
         macos_app_translocated: bundle_probe.is_some_and(|(translocated, _)| translocated),
         macos_bundle_volume_read_only: bundle_probe
             .is_some_and(|(_, probe)| probe == DirectoryProbe::ReadOnlyFilesystem),
-        package: env::var(product.package_env).ok(),
+        package: env::var(product.package_env)
+            .ok()
+            .map(|marker| DistributionPackage::from_marker(&marker)),
         executable_dir_writable: executable_dir_writable(product, executable_path.as_deref()),
         docker_env_present: Path::new("/.dockerenv").exists(),
         os: current_os(),
@@ -57,8 +59,7 @@ pub fn collect_installation_assessment(product: &ProductDescriptor) -> Installat
         ),
         windows_distribution_owner,
         windows_legacy_msi_registry_key_exists,
-        tray_supervised: env::var(product.tray_supervised_env)
-            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+        tray_supervised: env_marker_enabled(product.tray_supervised_env),
         executable_path,
     };
 
@@ -77,7 +78,17 @@ fn canonical_executable_path(path: PathBuf) -> PathBuf {
     fs::canonicalize(&path).unwrap_or(path)
 }
 
-fn current_os() -> InstallationOs {
+/// Whether an on/off environment marker is set to an "on" value.
+fn env_marker_enabled(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| marker_enabled(&value))
+}
+
+fn marker_enabled(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
+}
+
+/// The operating-system family this build runs on.
+pub(crate) fn current_os() -> InstallationOs {
     match env::consts::OS {
         "windows" => InstallationOs::Windows,
         "macos" => InstallationOs::Macos,
@@ -258,7 +269,9 @@ fn windows_session_zero() -> bool {
 }
 
 #[cfg(windows)]
-fn windows_registry_evidence(product: &ProductDescriptor) -> (Option<String>, bool) {
+fn windows_registry_evidence(
+    product: &ProductDescriptor,
+) -> (Option<WindowsDistributionOwner>, bool) {
     use std::ptr;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW,
@@ -280,14 +293,17 @@ fn windows_registry_evidence(product: &ProductDescriptor) -> (Option<String>, bo
         return (None, false);
     }
 
-    let owner = registry_string_value(key, "DistributionOwner", REG_SZ);
+    let owner = registry_string_value(key, "DistributionOwner", REG_SZ)
+        .map(|owner| WindowsDistributionOwner::from_registry(&owner));
     // SAFETY: This function owns the registry key returned by `RegOpenKeyExW`.
     unsafe { RegCloseKey(key) };
     (owner, true)
 }
 
 #[cfg(not(windows))]
-fn windows_registry_evidence(_product: &ProductDescriptor) -> (Option<String>, bool) {
+fn windows_registry_evidence(
+    _product: &ProductDescriptor,
+) -> (Option<WindowsDistributionOwner>, bool) {
     (None, false)
 }
 
@@ -415,7 +431,7 @@ mod tests {
         assert!(assessment.eligible);
         assert!(assessment.tray_supervised);
 
-        evidence.windows_distribution_owner = Some("winget".into());
+        evidence.windows_distribution_owner = Some(WindowsDistributionOwner::Winget);
         assert_eq!(
             classify_installation(&evidence).kind,
             InstallationKind::Winget
@@ -446,6 +462,16 @@ mod tests {
             &executable,
             &root.join("missing")
         ));
+    }
+
+    #[test]
+    fn only_one_and_true_switch_a_marker_on() {
+        for on in ["1", "true", "TRUE", "True"] {
+            assert!(marker_enabled(on), "{on}");
+        }
+        for off in ["", "0", "false", "yes", " 1", "true "] {
+            assert!(!marker_enabled(off), "{off:?}");
+        }
     }
 
     #[test]
