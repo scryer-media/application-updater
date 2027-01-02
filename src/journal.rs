@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::fault::{HelperFault, NotFoundFault, RepositoryFault, ValidationFault};
+use crate::manifest::Tolerant;
+use crate::phases::UpgradePhase;
 use crate::{Error, Result};
 
 /// Crash-safe handoff between applying an upgrade and validating the next boot.
@@ -27,7 +30,11 @@ pub struct ApplicationUpgradeJournal {
     pub backup_path: PathBuf,
     #[serde(default)]
     pub backup_paths: Vec<PathBuf>,
-    pub phase: String,
+    /// A phase this build does not know is kept as the word it read, and is
+    /// written back unchanged.
+    pub phase: Tolerant<UpgradePhase>,
+    /// The message of the [`HelperFault`] the helper stopped on, for the
+    /// operator. Messages differ between releases; nothing decides on them.
     pub helper_error: Option<String>,
     #[serde(default, with = "written_at_text")]
     pub written_at: Option<Timestamp>,
@@ -44,19 +51,9 @@ pub struct ApplicationUpgradeJournal {
 }
 
 pub fn write_journal(path: &Path, journal: &ApplicationUpgradeJournal) -> Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        Error::Repository("application upgrade journal path has no parent directory".to_string())
-    })?;
-    fs::create_dir_all(parent).map_err(|error| {
-        Error::Repository(format!(
-            "failed to create application upgrade journal directory: {error}"
-        ))
-    })?;
-    let bytes = serde_json::to_vec(journal).map_err(|error| {
-        Error::Repository(format!(
-            "failed to encode application upgrade journal: {error}"
-        ))
-    })?;
+    let parent = path.parent().ok_or(RepositoryFault::JournalHasNoParent)?;
+    fs::create_dir_all(parent).map_err(RepositoryFault::CreateJournalDirectory)?;
+    let bytes = serde_json::to_vec(journal).map_err(RepositoryFault::EncodeJournal)?;
     let temporary = parent.join(format!(".journal-{}.tmp", journal.run_id));
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -65,35 +62,20 @@ pub fn write_journal(path: &Path, journal: &ApplicationUpgradeJournal) -> Result
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temporary).map_err(|error| {
-        Error::Repository(format!(
-            "failed to create application upgrade journal: {error}"
-        ))
-    })?;
-    file.write_all(&bytes).map_err(|error| {
-        Error::Repository(format!(
-            "failed to write application upgrade journal: {error}"
-        ))
-    })?;
-    file.sync_all().map_err(|error| {
-        Error::Repository(format!(
-            "failed to flush application upgrade journal: {error}"
-        ))
-    })?;
+    let mut file = options
+        .open(&temporary)
+        .map_err(RepositoryFault::CreateJournal)?;
+    file.write_all(&bytes)
+        .map_err(RepositoryFault::WriteJournal)?;
+    file.sync_all().map_err(RepositoryFault::FlushJournal)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).map_err(|error| {
-            Error::Repository(format!(
-                "failed to protect application upgrade journal: {error}"
-            ))
-        })?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
+            .map_err(RepositoryFault::ProtectJournal)?;
     }
-    activate_journal(&temporary, path).map_err(|error| {
-        Error::Repository(format!(
-            "failed to activate application upgrade journal: {error}"
-        ))
-    })
+    activate_journal(&temporary, path)
+        .map_err(|error| Error::from(RepositoryFault::ActivateJournal(error)))
 }
 
 #[cfg(not(windows))]
@@ -152,14 +134,12 @@ pub fn load_journal(path: &Path) -> Result<Option<ApplicationUpgradeJournal>> {
         Ok(raw) => raw,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(Error::Repository(format!(
-                "failed to read application upgrade journal: {error}"
-            )));
+            return Err(RepositoryFault::ReadJournal(error).into());
         }
     };
     serde_json::from_slice(&raw)
         .map(Some)
-        .map_err(|error| Error::Validation(format!("invalid application upgrade journal: {error}")))
+        .map_err(|error| Error::from(ValidationFault::InvalidJournal(error)))
 }
 
 /// Persist a terminal status observed by the temporary upgrade helper.
@@ -168,17 +148,14 @@ pub fn load_journal(path: &Path) -> Result<Option<ApplicationUpgradeJournal>> {
 /// atomic-write logic inside each application's helper executable.
 pub fn application_upgrade_helper_update_journal(
     path: &Path,
-    phase: &str,
-    helper_error: Option<String>,
+    phase: UpgradePhase,
+    helper_error: Option<&HelperFault>,
 ) -> Result<()> {
-    let mut journal = load_journal(path)?.ok_or_else(|| {
-        Error::NotFound(format!(
-            "application upgrade journal '{}' was not found",
-            path.display()
-        ))
+    let mut journal = load_journal(path)?.ok_or_else(|| NotFoundFault::Journal {
+        path: path.to_path_buf(),
     })?;
-    journal.phase = phase.to_string();
-    journal.helper_error = helper_error;
+    journal.phase = Tolerant::Known(phase);
+    journal.helper_error = helper_error.map(HelperFault::to_string);
     write_journal(path, &journal)
 }
 
@@ -186,10 +163,11 @@ pub fn remove_file_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::Repository(format!(
-            "failed to remove application upgrade file '{}': {error}",
-            path.display()
-        ))),
+        Err(error) => Err(RepositoryFault::RemoveFile {
+            path: path.to_path_buf(),
+            error,
+        }
+        .into()),
     }
 }
 
@@ -197,10 +175,11 @@ pub fn remove_dir_if_exists(path: &Path) -> Result<()> {
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::Repository(format!(
-            "failed to remove application upgrade staging directory '{}': {error}",
-            path.display()
-        ))),
+        Err(error) => Err(RepositoryFault::RemoveStagingDirectory {
+            path: path.to_path_buf(),
+            error,
+        }
+        .into()),
     }
 }
 
@@ -259,7 +238,7 @@ mod written_at_text {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phases;
+    use crate::fault::InstallerFault;
     use crate::product::test_product::EXAMPLEAPP;
 
     #[test]
@@ -276,7 +255,7 @@ mod tests {
             backup_paths: vec![PathBuf::from(
                 "/opt/exampleapp/exampleapp.pre-upgrade-0.18.21",
             )],
-            phase: phases::RESTARTING.to_string(),
+            phase: Tolerant::Known(UpgradePhase::Restarting),
             helper_error: None,
             written_at: Some(Timestamp::now()),
             macos_bundle_upgrade: false,
@@ -331,7 +310,7 @@ mod tests {
             backup_paths: vec![PathBuf::from(
                 "/Applications/ExampleApp.app.pre-upgrade-1.2.2",
             )],
-            phase: phases::RESTARTING.to_string(),
+            phase: Tolerant::Known(UpgradePhase::Restarting),
             helper_error: None,
             written_at: Some(Timestamp::now()),
             macos_bundle_upgrade: true,
@@ -355,7 +334,7 @@ mod tests {
             backup_paths: vec![PathBuf::from(
                 "C:/ExampleApp/exampleapp.exe.pre-upgrade-0.18.21",
             )],
-            phase: phases::RESTARTING.to_string(),
+            phase: Tolerant::Known(UpgradePhase::Restarting),
             helper_error: None,
             written_at: Some(Timestamp::now()),
             macos_bundle_upgrade: false,
@@ -365,15 +344,15 @@ mod tests {
 
         application_upgrade_helper_update_journal(
             &path,
-            phases::REBOOT_REQUIRED,
-            Some("elevation was declined".to_string()),
+            UpgradePhase::RebootRequired,
+            Some(&InstallerFault::ElevationDeclined.into()),
         )
         .expect("update an existing journal in place");
 
         let updated = load_journal(&path)
             .expect("load updated journal")
             .expect("journal exists");
-        assert_eq!(updated.phase, phases::REBOOT_REQUIRED);
+        assert_eq!(updated.phase, Tolerant::Known(UpgradePhase::RebootRequired));
         assert_eq!(
             updated.helper_error.as_deref(),
             Some("elevation was declined")
@@ -381,6 +360,79 @@ mod tests {
         assert_eq!(updated.run_id, journal.run_id);
         assert_eq!(updated.written_at, journal.written_at);
     }
+
+    const JOURNAL: &str = r#"{"schema":"exampleapp.upgrade.journal.v1","run_id":"run-1","expected_version":"0.18.22","expected_tag":"v0.18.22","executable_path":"C:/ExampleApp/exampleapp.exe","backup_path":"C:/ExampleApp/exampleapp.exe.pre-upgrade-0.18.21","backup_paths":["C:/ExampleApp/exampleapp.exe.pre-upgrade-0.18.21"],"phase":"restarting","helper_error":null,"written_at":"2026-08-24T12:00:00.123456Z","macos_bundle_upgrade":false,"staging_dir":null}"#;
+    const HELPER_JOURNAL: &str = r#"{"schema":"exampleapp.upgrade.journal.v1","run_id":"run-1","expected_version":"0.18.22","expected_tag":"v0.18.22","executable_path":"C:/ExampleApp/exampleapp.exe","backup_path":"C:/ExampleApp/exampleapp.exe.pre-upgrade-0.18.21","backup_paths":["C:/ExampleApp/exampleapp.exe.pre-upgrade-0.18.21"],"phase":"reboot_required","helper_error":"installer exit code 1603; installer log: C:/data/msi-run-1.log","written_at":"2026-08-24T12:00:00.123456Z","macos_bundle_upgrade":false,"staging_dir":null}"#;
+    const LATER_JOURNAL: &str = r#"{"schema":"exampleapp.upgrade.journal.v1","run_id":"run-1","expected_version":"0.18.22","expected_tag":"v0.18.22","executable_path":"C:/ExampleApp/exampleapp.exe","backup_path":"C:/ExampleApp/exampleapp.exe.pre-upgrade-0.18.21","backup_paths":["C:/ExampleApp/exampleapp.exe.pre-upgrade-0.18.21"],"phase":"a_later_phase","helper_error":null,"written_at":"2026-08-24T12:00:00.123456Z","macos_bundle_upgrade":true,"staging_dir":"/Applications/.exampleapp-upgrade-new-1.2.3"}"#;
+
+    /// Journals as release 0.1.7 writes them, and one naming a phase this build
+    /// does not know: each reads back and is written again byte for byte.
+    #[test]
+    fn journals_from_another_release_are_read_and_rewritten_unchanged() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("journal.json");
+        for (text, phase) in [
+            (JOURNAL, Tolerant::Known(UpgradePhase::Restarting)),
+            (
+                HELPER_JOURNAL,
+                Tolerant::Known(UpgradePhase::RebootRequired),
+            ),
+            (
+                LATER_JOURNAL,
+                Tolerant::Unknown("a_later_phase".to_string()),
+            ),
+        ] {
+            fs::write(&path, text).expect("write fixture");
+            let journal = load_journal(&path)
+                .expect("load journal")
+                .expect("journal exists");
+            assert_eq!(journal.phase, phase);
+            write_journal(&path, &journal).expect("rewrite journal");
+            assert_eq!(fs::read_to_string(&path).expect("read journal"), text);
+        }
+    }
+
+    #[test]
+    fn the_helper_stores_the_words_an_earlier_release_stored() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("journal.json");
+        fs::write(&path, JOURNAL).expect("write fixture");
+        let fault = HelperFault::from(InstallerFault::ExitCode {
+            code: 1603,
+            log_path: Some(PathBuf::from("C:/data/msi-run-1.log")),
+        });
+        application_upgrade_helper_update_journal(
+            &path,
+            UpgradePhase::RebootRequired,
+            Some(&fault),
+        )
+        .expect("update journal");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read journal"),
+            HELPER_JOURNAL
+        );
+    }
+
+    #[test]
+    fn updating_a_missing_journal_names_it() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("journal.json");
+        let error =
+            application_upgrade_helper_update_journal(&path, UpgradePhase::Restarting, None)
+                .expect_err("there is no journal");
+        assert!(matches!(
+            &error,
+            Error::NotFound(NotFoundFault::Journal { path: missing }) if *missing == path
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "not found: application upgrade journal '{}' was not found",
+                path.display()
+            )
+        );
+    }
+
     #[test]
     fn written_at_keeps_its_spelling() {
         for (seconds, nanos, text) in [
